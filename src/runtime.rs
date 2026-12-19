@@ -18,9 +18,10 @@ use crate::error::FlashInferError;
 use crate::ffi::{
     DLManagedTensorVersioned, DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION,
     DLPackManagedTensorAllocator, DLPackSetErrorFn, DLPackVersion, KDL_CUDA, TVMFFIAny,
-    TVMFFIByteArray, TVMFFIObjectHandle, TVMFFIVersion, any_none, byte_array_to_string,
-    error_cell_ptr,
+    TVMFFIByteArray, TVMFFIObjectHandle, TVMFFIVersion, any_i64, any_none, any_object_handle,
+    byte_array_to_string, error_cell_ptr,
 };
+use crate::provider::provider_for_compute_capability;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_wheels.rs"));
 
@@ -33,26 +34,16 @@ const DEFAULT_CUBIN_REPOSITORY: &str =
     "https://edge.urm.nvidia.com/artifactory/sw-kernelinferencelibrary-public-generic-local";
 const TRTLLM_GEN_MOE_SM100_URI: &str = "fused_moe_trtllm_sm100";
 
-const FLASHINFER_NORM_SO_SUFFIX: &str = "flashinfer_jit_cache/jit_cache/norm/norm.so";
-const FLASHINFER_GDN_PREFILL_SM90_SO_SUFFIX: &str =
-    "flashinfer_jit_cache/jit_cache/gdn_prefill_sm90/gdn_prefill_sm90.so";
-const FLASHINFER_PAGE_SO_SUFFIX: &str = "flashinfer_jit_cache/jit_cache/page/page.so";
-const FLASHINFER_SAMPLING_SO_SUFFIX: &str = "flashinfer_jit_cache/jit_cache/sampling/sampling.so";
-const FLASHINFER_TOPK_SO_SUFFIX: &str = "flashinfer_jit_cache/jit_cache/topk/topk.so";
-const FLASHINFER_TRTLLM_COMM_SO_SUFFIX: &str =
-    "flashinfer_jit_cache/jit_cache/trtllm_comm/trtllm_comm.so";
-// Upstream quantization/fp4_quantization.py selects 120f for SM120/SM121 on CUDA >= 12.9.
-// The pinned cu130 wheel supports both; 120 contains SM120a code that cannot run on SM121.
-const FLASHINFER_FP4_QUANTIZATION_SM120F_SO_SUFFIX: &str =
-    "flashinfer_jit_cache/jit_cache/fp4_quantization_120f/fp4_quantization_120f.so";
-const FLASHINFER_FP4_GEMM_SM120_SO_SUFFIX: &str =
-    "flashinfer_jit_cache/jit_cache/fp4_gemm_cutlass_sm120/fp4_gemm_cutlass_sm120.so";
 const TVMFFI_SO_MEMBER: &str = "tvm_ffi/lib/libtvm_ffi.so";
 const WHEEL_CACHE_DIR_NAME: &str = "wheels";
 const SHA256SUM_PROGRAM: &str = "sha256sum";
 
 const EXPECTED_TVMFFI_MAJOR: u32 = 0;
 const EXPECTED_TVMFFI_MINOR: u32 = 1;
+const MIN_TVMFFI_PATCH: u32 = 11;
+// cudaDevAttrComputeCapabilityMajor/Minor from CUDA driver_types.h.
+const CUDA_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
+const CUDA_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 
 type TVMFFIGetVersionFn = unsafe extern "C" fn(*mut TVMFFIVersion);
 type TVMFFIEnvSetStreamFn = unsafe extern "C" fn(i32, i32, *mut c_void, *mut *mut c_void) -> i32;
@@ -72,8 +63,6 @@ type TVMFFIStringFromByteArrayFn =
     unsafe extern "C" fn(*const TVMFFIByteArray, *mut TVMFFIAny) -> i32;
 type TVMFFITensorFromDLPackVersionedFn =
     unsafe extern "C" fn(*mut DLManagedTensorVersioned, i32, i32, *mut TVMFFIObjectHandle) -> i32;
-type TVMFFITensorToDLPackVersionedFn =
-    unsafe extern "C" fn(TVMFFIObjectHandle, *mut *mut DLManagedTensorVersioned) -> i32;
 type TVMFFISafeCallFn =
     unsafe extern "C" fn(*mut c_void, *const TVMFFIAny, i32, *mut TVMFFIAny) -> i32;
 type FlashInferCubinCallbackFn = unsafe extern "C" fn(*const c_char, *const c_char);
@@ -84,10 +73,11 @@ type CudaFreeFn = unsafe extern "C" fn(*mut c_void) -> i32;
 type CudaMallocAsyncFn = unsafe extern "C" fn(*mut *mut c_void, usize, *mut c_void) -> i32;
 type CudaFreeAsyncFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 type CudaGetDeviceFn = unsafe extern "C" fn(*mut i32) -> i32;
+type CudaDeviceGetAttributeFn = unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int;
 type CudaSetDeviceFn = unsafe extern "C" fn(i32) -> i32;
 type CudaGetErrorStringFn = unsafe extern "C" fn(i32) -> *const c_char;
 type CudaMemcpyAsyncFn =
-    unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32, *mut c_void) -> i32;
+    unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, *mut c_void) -> c_int;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedRuntimeConfig {
@@ -148,7 +138,7 @@ impl RuntimeConfig {
     }
 }
 
-/// Ensures the build-selected FlashInfer JIT-cache and TVM-FFI wheels are
+/// Ensures the build-selected FlashInfer provider and TVM-FFI wheels are
 /// locally available and SHA-256 valid without initializing CUDA or loading
 /// shared libraries.
 pub fn prefetch_pinned_wheels(config: RuntimeConfig) -> Result<(), FlashInferError> {
@@ -157,23 +147,9 @@ pub fn prefetch_pinned_wheels(config: RuntimeConfig) -> Result<(), FlashInferErr
     Ok(())
 }
 
-#[derive(Debug)]
-struct ExtractedArtifacts {
-    artifact_dir: PathBuf,
-    norm_so_path: PathBuf,
-    gdn_prefill_sm90_so_path: PathBuf,
-    page_so_path: PathBuf,
-    sampling_so_path: PathBuf,
-    topk_so_path: PathBuf,
-    trtllm_comm_so_path: PathBuf,
-    fp4_quantization_sm120f_so_path: PathBuf,
-    fp4_gemm_sm120_so_path: PathBuf,
-    tvmffi_so_path: PathBuf,
-}
-
 struct MaterializedWheels {
-    jit_cache_wheel_path: PathBuf,
-    tvmffi_wheel_path: PathBuf,
+    providers: HashMap<&'static str, PathBuf>,
+    tvmffi: PathBuf,
 }
 
 #[derive(Clone, Copy)]
@@ -185,67 +161,81 @@ struct PinnedWheelMetadata<'a> {
 }
 
 struct LoadedKernel {
-    _lib: Library,
-    run: TVMFFISafeCallFn,
+    lib: Library,
+    path: PathBuf,
+    symbols: HashMap<&'static str, TVMFFISafeCallFn>,
 }
 
-struct LoadedFusedMoeKernel {
-    _lib: Library,
-    init: TVMFFISafeCallFn,
+struct KernelWheel {
+    path: PathBuf,
+    artifact_dir: PathBuf,
+    member_prefix: String,
+    modules: Mutex<HashMap<String, LoadedKernel>>,
+}
+
+impl KernelWheel {
+    fn new(path: PathBuf, artifact_dir: PathBuf, member_prefix: String) -> Self {
+        Self {
+            path,
+            artifact_dir,
+            member_prefix,
+            modules: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn extract(&self, uri: &str) -> Result<PathBuf, FlashInferError> {
+        let filename = format!("{uri}.so");
+        let member = format!("{}/{uri}/{filename}", self.member_prefix);
+        let path = self.artifact_dir.join(uri).join(filename);
+        extract_cached_artifact(&self.artifact_dir, &path, || {
+            extract_member_from_wheel_by_suffix(&self.path, &member, &path)
+        })?;
+        Ok(path)
+    }
+
+    fn symbol(
+        &self,
+        uri: &str,
+        symbol: &'static str,
+        override_path: Option<&Path>,
+    ) -> Result<TVMFFISafeCallFn, FlashInferError> {
+        let mut modules = self.modules.lock().map_err(|_| {
+            FlashInferError::invalid_argument("kernel module cache lock is poisoned")
+        })?;
+        if let Some(module) = modules.get_mut(uri) {
+            return module.symbol(symbol);
+        }
+
+        let path = match override_path {
+            Some(path) => path.to_path_buf(),
+            None => self.extract(uri)?,
+        };
+        let mut module = LoadedKernel {
+            lib: open_kernel_library(&path, uri)?,
+            path,
+            symbols: HashMap::new(),
+        };
+        let call = module.symbol(symbol)?;
+        modules.insert(uri.to_owned(), module);
+        Ok(call)
+    }
+}
+
+impl LoadedKernel {
+    fn symbol(&mut self, name: &'static str) -> Result<TVMFFISafeCallFn, FlashInferError> {
+        if let Some(&symbol) = self.symbols.get(name) {
+            return Ok(symbol);
+        }
+        // SAFETY: callers select TVM-FFI safe-call exports in this module.
+        let symbol = unsafe { resolve_symbol(&self.lib, &self.path, name.as_bytes(), name)? };
+        self.symbols.insert(name, symbol);
+        Ok(symbol)
+    }
 }
 
 struct LoadedTrtllmGenMoeKernel {
     _lib: Library,
     fp8_block_scale_moe: TVMFFISafeCallFn,
-}
-
-#[derive(Clone, Copy)]
-struct BatchPrefillKernelFns {
-    plan: TVMFFISafeCallFn,
-    ragged_run: TVMFFISafeCallFn,
-    paged_run: TVMFFISafeCallFn,
-}
-
-struct LoadedBatchPrefillKernel {
-    _lib: Library,
-    fns: BatchPrefillKernelFns,
-}
-
-#[derive(Clone, Copy)]
-struct BatchDecodeKernelFns {
-    plan: TVMFFISafeCallFn,
-    run: TVMFFISafeCallFn,
-}
-
-struct LoadedBatchDecodeKernel {
-    _lib: Library,
-    fns: BatchDecodeKernelFns,
-}
-
-#[derive(Clone, Copy)]
-struct BatchMlaKernelFns {
-    plan: TVMFFISafeCallFn,
-    run: TVMFFISafeCallFn,
-}
-
-struct LoadedBatchMlaKernel {
-    _lib: Library,
-    fns: BatchMlaKernelFns,
-}
-
-#[derive(Clone, Copy)]
-struct SamplingKernelFns {
-    softmax: TVMFFISafeCallFn,
-    sampling_from_probs: TVMFFISafeCallFn,
-    sampling_from_logits: TVMFFISafeCallFn,
-    top_p_sampling_from_probs: TVMFFISafeCallFn,
-    top_k_sampling_from_probs: TVMFFISafeCallFn,
-    min_p_sampling_from_probs: TVMFFISafeCallFn,
-    top_k_top_p_sampling_from_probs: TVMFFISafeCallFn,
-    top_p_renorm_probs: TVMFFISafeCallFn,
-    top_k_renorm_probs: TVMFFISafeCallFn,
-    top_k_mask_logits: TVMFFISafeCallFn,
-    chain_speculative_sampling: TVMFFISafeCallFn,
 }
 
 #[derive(Clone, Copy)]
@@ -263,19 +253,30 @@ pub(crate) enum SamplingKernel {
     ChainSpeculativeSampling,
 }
 
+impl SamplingKernel {
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::Softmax => "__tvm_ffi_softmax",
+            Self::SamplingFromProbs => "__tvm_ffi_sampling_from_probs",
+            Self::SamplingFromLogits => "__tvm_ffi_sampling_from_logits",
+            Self::TopPSamplingFromProbs => "__tvm_ffi_top_p_sampling_from_probs",
+            Self::TopKSamplingFromProbs => "__tvm_ffi_top_k_sampling_from_probs",
+            Self::MinPSamplingFromProbs => "__tvm_ffi_min_p_sampling_from_probs",
+            Self::TopKTopPSamplingFromProbs => "__tvm_ffi_top_k_top_p_sampling_from_probs",
+            Self::TopPRenormProbs => "__tvm_ffi_top_p_renorm_probs",
+            Self::TopKRenormProbs => "__tvm_ffi_top_k_renorm_probs",
+            Self::TopKMaskLogits => "__tvm_ffi_top_k_mask_logits",
+            Self::ChainSpeculativeSampling => "__tvm_ffi_chain_speculative_sampling",
+        }
+    }
+}
+
 pub struct FlashInferRuntime {
     resolved: ResolvedRuntimeConfig,
-    jit_cache_wheel_path: PathBuf,
-    artifact_dir: PathBuf,
+    providers: HashMap<&'static str, KernelWheel>,
+    device_providers: Mutex<HashMap<i32, &'static str>>,
+    fp4_quantization_override: Option<PathBuf>,
     _tvmffi_lib: Library,
-    _norm_lib: Library,
-    _gdn_prefill_sm90_lib: Library,
-    _page_lib: Library,
-    _sampling_lib: Library,
-    _topk_lib: Library,
-    _trtllm_comm_lib: Library,
-    _fp4_quantization_sm120f_lib: Library,
-    _fp4_gemm_sm120_lib: Library,
     _tvmffi_get_version: TVMFFIGetVersionFn,
     tvmffi_env_set_stream: TVMFFIEnvSetStreamFn,
     tvmffi_error_move_from_raised: TVMFFIErrorMoveFromRaisedFn,
@@ -284,27 +285,6 @@ pub struct FlashInferRuntime {
     tvmffi_function_call: TVMFFIFunctionCallFn,
     tvmffi_string_from_byte_array: TVMFFIStringFromByteArrayFn,
     tvmffi_tensor_from_dlpack_versioned: TVMFFITensorFromDLPackVersionedFn,
-    tvmffi_tensor_to_dlpack_versioned: TVMFFITensorToDLPackVersionedFn,
-    tvm_ffi_rmsnorm: TVMFFISafeCallFn,
-    tvm_ffi_gemma_rmsnorm: TVMFFISafeCallFn,
-    tvm_ffi_gemma_fused_add_rmsnorm: TVMFFISafeCallFn,
-    tvm_ffi_gdn_prefill: TVMFFISafeCallFn,
-    tvm_ffi_append_paged_kv_cache: TVMFFISafeCallFn,
-    tvm_ffi_append_paged_mla_kv_cache: TVMFFISafeCallFn,
-    tvm_ffi_trtllm_allreduce_fusion: TVMFFISafeCallFn,
-    tvm_ffi_trtllm_lamport_initialize: TVMFFISafeCallFn,
-    tvm_ffi_radix_topk: TVMFFISafeCallFn,
-    tvm_ffi_fp4_quantize: TVMFFISafeCallFn,
-    tvm_ffi_block_scale_interleave_sm100: TVMFFISafeCallFn,
-    tvm_ffi_fp4_gemm: TVMFFISafeCallFn,
-    tvm_ffi_fp4_gemm_tactic_num: TVMFFISafeCallFn,
-    sampling_fns: SamplingKernelFns,
-    single_prefill_kernel_cache: Mutex<HashMap<String, LoadedKernel>>,
-    batch_prefill_kernel_cache: Mutex<HashMap<String, LoadedBatchPrefillKernel>>,
-    single_decode_kernel_cache: Mutex<HashMap<String, LoadedKernel>>,
-    batch_decode_kernel_cache: Mutex<HashMap<String, LoadedBatchDecodeKernel>>,
-    batch_mla_kernel_cache: Mutex<HashMap<String, LoadedBatchMlaKernel>>,
-    fused_moe_kernel_cache: Mutex<HashMap<String, LoadedFusedMoeKernel>>,
     trtllm_gen_moe_kernel: Mutex<Option<LoadedTrtllmGenMoeKernel>>,
     cubin_loader_config: CubinLoaderConfig,
 }
@@ -329,6 +309,7 @@ struct CudaRuntimeFns {
     malloc_async: Option<CudaMallocAsyncFn>,
     free_async: Option<CudaFreeAsyncFn>,
     get_device: CudaGetDeviceFn,
+    device_get_attribute: CudaDeviceGetAttributeFn,
     set_device: CudaSetDeviceFn,
     get_error_string: Option<CudaGetErrorStringFn>,
     memcpy_async: CudaMemcpyAsyncFn,
@@ -340,6 +321,48 @@ struct ManagedTensorContext {
     used_async_alloc: bool,
     shape: Box<[i64]>,
     strides: Box<[i64]>,
+}
+
+pub(crate) struct AnyObjectGuard<'a> {
+    runtime: &'a FlashInferRuntime,
+    object: Option<TVMFFIObjectHandle>,
+}
+
+pub(crate) struct RawObjectGuard<'a> {
+    runtime: &'a FlashInferRuntime,
+    object: TVMFFIObjectHandle,
+}
+
+impl<'a> RawObjectGuard<'a> {
+    pub(crate) fn new(runtime: &'a FlashInferRuntime, object: TVMFFIObjectHandle) -> Self {
+        Self { runtime, object }
+    }
+}
+
+impl Drop for RawObjectGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: this guard owns the handle returned by TVM-FFI.
+        unsafe { self.runtime.object_dec_ref(self.object) };
+    }
+}
+
+impl<'a> AnyObjectGuard<'a> {
+    /// Guards an owned TVM-FFI result. POD and None results require no release.
+    pub(crate) fn new(runtime: &'a FlashInferRuntime, value: &TVMFFIAny) -> Self {
+        Self {
+            runtime,
+            object: any_object_handle(value),
+        }
+    }
+}
+
+impl Drop for AnyObjectGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(object) = self.object {
+            // SAFETY: the guarded Any already owns one reference to this object.
+            unsafe { self.runtime.object_dec_ref(object) };
+        }
+    }
 }
 
 impl FlashInferRuntime {
@@ -400,77 +423,128 @@ impl FlashInferRuntime {
         Ok(())
     }
 
-    pub(crate) unsafe fn call_gemma_rmsnorm(
-        &self,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code =
-            unsafe { (self.tvm_ffi_gemma_rmsnorm)(std::ptr::null_mut(), args, num_args, result) };
-        if code == 0 {
-            return Ok(());
+    fn device_provider(&self, device_id: i32) -> Result<&'static str, FlashInferError> {
+        let mut devices = self.device_providers.lock().map_err(|_| {
+            FlashInferError::invalid_argument("CUDA device provider cache lock is poisoned")
+        })?;
+        if let Some(&provider) = devices.get(&device_id) {
+            return Ok(provider);
         }
-        Err(self.decode_raised_error(code))
+
+        let (major, minor) = cuda_compute_capability(device_id)?;
+        let provider = provider_for_compute_capability(major, minor)
+            .filter(|tag| self.providers.contains_key(tag))
+            .ok_or_else(|| FlashInferError::invalid_argument(format!(
+                "no pinned FlashInfer provider for CUDA compute capability {major}.{minor} (device {device_id})",
+            )))?;
+        devices.insert(device_id, provider);
+        Ok(provider)
     }
 
-    pub(crate) unsafe fn call_gemma_fused_add_rmsnorm(
+    pub(crate) unsafe fn call_kernel(
         &self,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
+        device_id: i32,
+        uri: &str,
+        symbol: &'static str,
+        args: &[TVMFFIAny],
+        result: &mut TVMFFIAny,
     ) -> Result<(), FlashInferError> {
-        let code = unsafe {
-            (self.tvm_ffi_gemma_fused_add_rmsnorm)(std::ptr::null_mut(), args, num_args, result)
+        let provider = self.device_provider(device_id)?;
+        let call = self.providers[provider].symbol(uri, symbol, None)?;
+        // SAFETY: caller owns the ABI-packed argument storage.
+        unsafe { self.call_kernel_symbol(call, args, result) }
+    }
+
+    pub(crate) unsafe fn call_trtllm_comm(
+        &self,
+        device_id: i32,
+        symbol: &'static str,
+        args: &[TVMFFIAny],
+        result: &mut TVMFFIAny,
+    ) -> Result<(), FlashInferError> {
+        let provider = self.device_provider(device_id)?;
+        // These v0.7.8 providers omit trtllm_comm.so.
+        if matches!(provider, "sm80" | "sm89" | "sm110a") {
+            return Err(FlashInferError::invalid_argument(format!(
+                "TensorRT-LLM communication is unavailable on {provider}"
+            )));
+        }
+        let call = self.providers[provider].symbol("trtllm_comm", symbol, None)?;
+        // SAFETY: caller owns the ABI-packed argument storage.
+        unsafe { self.call_kernel_symbol(call, args, result) }
+    }
+
+    pub(crate) unsafe fn call_fp4_quantization(
+        &self,
+        device_id: i32,
+        symbol: &'static str,
+        args: &[TVMFFIAny],
+        result: &mut TVMFFIAny,
+    ) -> Result<(), FlashInferError> {
+        let provider = self.device_provider(device_id)?;
+        let uri = match provider {
+            "sm120f" => "fp4_quantization_120f",
+            "sm121a" => "fp4_quantization_121",
+            _ => {
+                return Err(FlashInferError::invalid_argument(
+                    "NVFP4 requires SM120 or SM121",
+                ));
+            }
         };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
+        let call = self.providers[provider].symbol(
+            uri,
+            symbol,
+            self.fp4_quantization_override.as_deref(),
+        )?;
+        // SAFETY: caller owns the ABI-packed argument storage.
+        unsafe { self.call_kernel_symbol(call, args, result) }
     }
 
-    pub(crate) unsafe fn call_rmsnorm(
+    pub(crate) fn call_fp4_gemm_tactic_num(
         &self,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
+        result: &mut TVMFFIAny,
     ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe { (self.tvm_ffi_rmsnorm)(std::ptr::null_mut(), args, num_args, result) };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
+        // The SM120 GEMM tactic table is host-only and shared with the SM121 build.
+        let wheel = self
+            .providers
+            .get("sm120f")
+            .or_else(|| self.providers.get("sm121a"))
+            .ok_or_else(|| {
+                FlashInferError::invalid_argument("missing pinned FlashInfer SM120/SM121 provider")
+            })?;
+        let call = wheel.symbol(
+            "fp4_gemm_cutlass_sm120",
+            "__tvm_ffi_fp4_gemm_tactic_num",
+            None,
+        )?;
+        // SAFETY: the tactic count takes no arguments and writes a POD integer.
+        unsafe { self.call_kernel_symbol(call, &[], result) }
     }
 
-    pub(crate) unsafe fn call_fp4_quantize(
+    pub(crate) unsafe fn call_sampling(
         &self,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
+        device_id: i32,
+        kernel: SamplingKernel,
+        args: &[TVMFFIAny],
+        result: &mut TVMFFIAny,
     ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code =
-            unsafe { (self.tvm_ffi_fp4_quantize)(std::ptr::null_mut(), args, num_args, result) };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
+        // SAFETY: caller owns the ABI-packed argument storage.
+        unsafe { self.call_kernel(device_id, "sampling", kernel.symbol(), args, result) }
     }
 
-    pub(crate) unsafe fn call_block_scale_interleave_sm100(
+    unsafe fn call_kernel_symbol(
         &self,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
+        call: TVMFFISafeCallFn,
+        args: &[TVMFFIAny],
+        result: &mut TVMFFIAny,
     ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
+        // SAFETY: the loaded library lives for the runtime's lifetime, and the
+        // caller keeps the argument storage live for the duration of the call.
         let code = unsafe {
-            (self.tvm_ffi_block_scale_interleave_sm100)(
+            call(
                 std::ptr::null_mut(),
-                args,
-                num_args,
+                args.as_ptr(),
+                args.len() as i32,
                 result,
             )
         };
@@ -480,274 +554,23 @@ impl FlashInferRuntime {
         Err(self.decode_raised_error(code))
     }
 
-    pub(crate) unsafe fn call_fp4_gemm(
-        &self,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe { (self.tvm_ffi_fp4_gemm)(std::ptr::null_mut(), args, num_args, result) };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
-    pub(crate) unsafe fn call_fp4_gemm_tactic_num(
-        &self,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe {
-            (self.tvm_ffi_fp4_gemm_tactic_num)(std::ptr::null_mut(), std::ptr::null(), 0, result)
-        };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
-    pub(crate) unsafe fn call_gdn_prefill(
-        &self,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code =
-            unsafe { (self.tvm_ffi_gdn_prefill)(std::ptr::null_mut(), args, num_args, result) };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
-    pub(crate) unsafe fn call_append_paged_kv_cache(
-        &self,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe {
-            (self.tvm_ffi_append_paged_kv_cache)(std::ptr::null_mut(), args, num_args, result)
-        };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
-    pub(crate) unsafe fn call_append_paged_mla_kv_cache(
-        &self,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe {
-            (self.tvm_ffi_append_paged_mla_kv_cache)(std::ptr::null_mut(), args, num_args, result)
-        };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
-    pub(crate) unsafe fn call_trtllm_allreduce_fusion(
-        &self,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe {
-            (self.tvm_ffi_trtllm_allreduce_fusion)(std::ptr::null_mut(), args, num_args, result)
-        };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
-    pub(crate) unsafe fn call_trtllm_lamport_initialize(
-        &self,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe {
-            (self.tvm_ffi_trtllm_lamport_initialize)(std::ptr::null_mut(), args, num_args, result)
-        };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
-    pub(crate) unsafe fn call_sampling(
-        &self,
-        kernel: SamplingKernel,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        let function = match kernel {
-            SamplingKernel::Softmax => self.sampling_fns.softmax,
-            SamplingKernel::SamplingFromProbs => self.sampling_fns.sampling_from_probs,
-            SamplingKernel::SamplingFromLogits => self.sampling_fns.sampling_from_logits,
-            SamplingKernel::TopPSamplingFromProbs => self.sampling_fns.top_p_sampling_from_probs,
-            SamplingKernel::TopKSamplingFromProbs => self.sampling_fns.top_k_sampling_from_probs,
-            SamplingKernel::MinPSamplingFromProbs => self.sampling_fns.min_p_sampling_from_probs,
-            SamplingKernel::TopKTopPSamplingFromProbs => {
-                self.sampling_fns.top_k_top_p_sampling_from_probs
-            }
-            SamplingKernel::TopPRenormProbs => self.sampling_fns.top_p_renorm_probs,
-            SamplingKernel::TopKRenormProbs => self.sampling_fns.top_k_renorm_probs,
-            SamplingKernel::TopKMaskLogits => self.sampling_fns.top_k_mask_logits,
-            SamplingKernel::ChainSpeculativeSampling => {
-                self.sampling_fns.chain_speculative_sampling
-            }
-        };
-        // SAFETY: every symbol has TVMFFISafeCallType and arguments are validated by callers.
-        let code = unsafe { function(std::ptr::null_mut(), args, num_args, result) };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
-    pub(crate) unsafe fn call_radix_topk(
-        &self,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType and arguments are validated by the
-        // typed top-k wrapper.
-        let code =
-            unsafe { (self.tvm_ffi_radix_topk)(std::ptr::null_mut(), args, num_args, result) };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
-    pub(crate) unsafe fn call_single_prefill(
-        &self,
-        kernel_uri: &str,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let run = unsafe { self.resolve_single_prefill_kernel(kernel_uri)? };
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe { run(std::ptr::null_mut(), args, num_args, result) };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
-    pub(crate) unsafe fn call_batch_prefill_plan(
-        &self,
-        kernel_uri: &str,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let fns = unsafe { self.resolve_batch_prefill_kernel(kernel_uri)? };
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe { (fns.plan)(std::ptr::null_mut(), args, num_args, result) };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
-    pub(crate) unsafe fn call_batch_prefill_ragged(
-        &self,
-        kernel_uri: &str,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let fns = unsafe { self.resolve_batch_prefill_kernel(kernel_uri)? };
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe { (fns.ragged_run)(std::ptr::null_mut(), args, num_args, result) };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
-    pub(crate) unsafe fn call_batch_prefill_paged(
-        &self,
-        kernel_uri: &str,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let fns = unsafe { self.resolve_batch_prefill_kernel(kernel_uri)? };
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe { (fns.paged_run)(std::ptr::null_mut(), args, num_args, result) };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
-    pub(crate) unsafe fn call_single_decode(
-        &self,
-        kernel_uri: &str,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let run = unsafe { self.resolve_single_decode_kernel(kernel_uri)? };
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe { run(std::ptr::null_mut(), args, num_args, result) };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
-    pub(crate) unsafe fn call_fused_moe_init(
-        &self,
-        kernel_uri: &str,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let init = unsafe { self.resolve_fused_moe_kernel(kernel_uri)? };
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe { init(std::ptr::null_mut(), args, num_args, result) };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
     pub(crate) unsafe fn call_trtllm_gen_fp8_block_scale_moe_sm100(
         &self,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
+        args: &[TVMFFIAny],
+        result: &mut TVMFFIAny,
     ) -> Result<(), FlashInferError> {
         // SAFETY: symbol signature follows TVMFFISafeCallType.
         let call = unsafe { self.resolve_trtllm_gen_moe_sm100()? };
         clear_last_cubin_error();
         // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe { call(std::ptr::null_mut(), args, num_args, result) };
+        let code = unsafe {
+            call(
+                std::ptr::null_mut(),
+                args.as_ptr(),
+                args.len() as i32,
+                result,
+            )
+        };
         let cubin_error = take_last_cubin_error();
         if code != 0 {
             let call_error = self.decode_raised_error(code);
@@ -764,74 +587,6 @@ impl FlashInferRuntime {
             )));
         }
         Ok(())
-    }
-
-    pub(crate) unsafe fn call_batch_decode_plan(
-        &self,
-        kernel_uri: &str,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let fns = unsafe { self.resolve_batch_decode_kernel(kernel_uri)? };
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe { (fns.plan)(std::ptr::null_mut(), args, num_args, result) };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
-    pub(crate) unsafe fn call_batch_mla_plan(
-        &self,
-        kernel_uri: &str,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let fns = unsafe { self.resolve_batch_mla_kernel(kernel_uri)? };
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe { (fns.plan)(std::ptr::null_mut(), args, num_args, result) };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
-    pub(crate) unsafe fn call_batch_mla_run(
-        &self,
-        kernel_uri: &str,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let fns = unsafe { self.resolve_batch_mla_kernel(kernel_uri)? };
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe { (fns.run)(std::ptr::null_mut(), args, num_args, result) };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
-    }
-
-    pub(crate) unsafe fn call_batch_decode_run(
-        &self,
-        kernel_uri: &str,
-        args: *const TVMFFIAny,
-        num_args: i32,
-        result: *mut TVMFFIAny,
-    ) -> Result<(), FlashInferError> {
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let fns = unsafe { self.resolve_batch_decode_kernel(kernel_uri)? };
-        // SAFETY: symbol signature follows TVMFFISafeCallType.
-        let code = unsafe { (fns.run)(std::ptr::null_mut(), args, num_args, result) };
-        if code == 0 {
-            return Ok(());
-        }
-        Err(self.decode_raised_error(code))
     }
 
     pub(crate) unsafe fn get_global_function(
@@ -870,6 +625,22 @@ impl FlashInferRuntime {
             return Ok(());
         }
         Err(self.decode_raised_error(code))
+    }
+
+    /// Returns one owned element from a live TVM-FFI array.
+    pub(crate) unsafe fn array_get_item(
+        &self,
+        array: TVMFFIAny,
+        index: i64,
+    ) -> Result<TVMFFIAny, FlashInferError> {
+        // SAFETY: lookup gives this function an owned reference.
+        let getter = unsafe { self.get_global_function("ffi.ArrayGetItem")? };
+        let _getter_guard = RawObjectGuard::new(self, getter);
+        let mut args = [array, any_i64(index)];
+        let mut result = any_none();
+        // SAFETY: the array stays live for the call.
+        unsafe { self.call_function(getter, args.as_mut_ptr(), 2, &mut result)? };
+        Ok(result)
     }
 
     pub(crate) unsafe fn string_to_any(&self, value: &str) -> Result<TVMFFIAny, FlashInferError> {
@@ -915,46 +686,6 @@ impl FlashInferRuntime {
         Ok(out)
     }
 
-    pub(crate) unsafe fn tensor_to_dlpack_versioned(
-        &self,
-        tensor: TVMFFIObjectHandle,
-    ) -> Result<*mut DLManagedTensorVersioned, FlashInferError> {
-        if tensor.is_null() {
-            return Err(FlashInferError::invalid_argument(
-                "cannot export a null TVM tensor to DLPack",
-            ));
-        }
-        let mut out: *mut DLManagedTensorVersioned = std::ptr::null_mut();
-        // SAFETY: tensor is an owned TVM tensor object returned by a safe call.
-        let code = unsafe { (self.tvmffi_tensor_to_dlpack_versioned)(tensor, &mut out as *mut _) };
-        if code != 0 {
-            return Err(self.decode_raised_error(code));
-        }
-        if out.is_null() {
-            return Err(FlashInferError::invalid_argument(
-                "TVMFFITensorToDLPackVersioned returned a null managed tensor",
-            ));
-        }
-        Ok(out)
-    }
-
-    pub(crate) unsafe fn copy_device_to_device_async(
-        &self,
-        destination: *mut c_void,
-        source: *const c_void,
-        bytes: usize,
-        stream: *mut c_void,
-    ) -> Result<(), FlashInferError> {
-        let fns = cuda_runtime_fns().map_err(FlashInferError::invalid_argument)?;
-        // cudaMemcpyDeviceToDevice is enum value 3 in the CUDA runtime API.
-        let code = unsafe { (fns.memcpy_async)(destination, source, bytes, 3, stream) };
-        if code == 0 {
-            Ok(())
-        } else {
-            Err(FlashInferError::CudaCopy { code })
-        }
-    }
-
     pub(crate) unsafe fn object_dec_ref(&self, obj: TVMFFIObjectHandle) {
         if obj.is_null() {
             return;
@@ -963,128 +694,61 @@ impl FlashInferRuntime {
         let _ = unsafe { (self.tvmffi_object_dec_ref)(obj) };
     }
 
-    unsafe fn resolve_single_prefill_kernel(
+    pub(crate) unsafe fn copy_host_to_device_async(
         &self,
-        kernel_uri: &str,
-    ) -> Result<TVMFFISafeCallFn, FlashInferError> {
-        let mut cache = self.single_prefill_kernel_cache.lock().map_err(|_| {
-            FlashInferError::invalid_argument("single prefill cache lock is poisoned")
-        })?;
-
-        if let Some(kernel) = cache.get(kernel_uri) {
-            return Ok(kernel.run);
+        device_id: i32,
+        destination: *mut c_void,
+        source: *const c_void,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> Result<(), FlashInferError> {
+        let fns = cuda_runtime_fns().map_err(FlashInferError::invalid_argument)?;
+        let mut previous_device = 0;
+        // SAFETY: CUDA writes the current device ordinal to the provided pointer.
+        let code = unsafe { (fns.get_device)(&mut previous_device) };
+        if code != 0 {
+            return Err(FlashInferError::invalid_argument(cuda_error_message(
+                fns, code,
+            )));
+        }
+        let switch_device = previous_device != device_id;
+        if switch_device {
+            // SAFETY: CUDA validates the device ordinal.
+            let code = unsafe { (fns.set_device)(device_id) };
+            if code != 0 {
+                return Err(FlashInferError::invalid_argument(cuda_error_message(
+                    fns, code,
+                )));
+            }
         }
 
-        let kernel_path =
-            extract_jit_kernel(&self.jit_cache_wheel_path, &self.artifact_dir, kernel_uri)?;
-
-        let kernel_lib =
-            unsafe { Library::open(Some(&kernel_path), libc::RTLD_NOW | libc::RTLD_LOCAL) }
-                .map_err(|e| FlashInferError::LibraryLoad {
-                    library: kernel_path.clone(),
-                    message: e.to_string(),
-                })?;
-
-        let run: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &kernel_lib,
-                &kernel_path,
-                b"__tvm_ffi_run\0",
-                "__tvm_ffi_run",
-            )?
+        const CUDA_MEMCPY_HOST_TO_DEVICE: c_int = 1;
+        // SAFETY: the caller supplies live host and CUDA buffers of at least `bytes`.
+        let copy_code = unsafe {
+            (fns.memcpy_async)(
+                destination,
+                source,
+                bytes,
+                CUDA_MEMCPY_HOST_TO_DEVICE,
+                stream,
+            )
         };
-
-        cache.insert(
-            kernel_uri.to_string(),
-            LoadedKernel {
-                _lib: kernel_lib,
-                run,
-            },
-        );
-        Ok(run)
-    }
-
-    unsafe fn resolve_single_decode_kernel(
-        &self,
-        kernel_uri: &str,
-    ) -> Result<TVMFFISafeCallFn, FlashInferError> {
-        let mut cache = self.single_decode_kernel_cache.lock().map_err(|_| {
-            FlashInferError::invalid_argument("single decode cache lock is poisoned")
-        })?;
-
-        if let Some(kernel) = cache.get(kernel_uri) {
-            return Ok(kernel.run);
+        let restore_code = if switch_device {
+            // SAFETY: this is the device ordinal returned by cudaGetDevice above.
+            unsafe { (fns.set_device)(previous_device) }
+        } else {
+            0
+        };
+        if copy_code != 0 {
+            return Err(FlashInferError::CudaCopy { code: copy_code });
         }
-
-        let kernel_path =
-            extract_jit_kernel(&self.jit_cache_wheel_path, &self.artifact_dir, kernel_uri)?;
-
-        let kernel_lib =
-            unsafe { Library::open(Some(&kernel_path), libc::RTLD_NOW | libc::RTLD_LOCAL) }
-                .map_err(|e| FlashInferError::LibraryLoad {
-                    library: kernel_path.clone(),
-                    message: e.to_string(),
-                })?;
-
-        let run: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &kernel_lib,
-                &kernel_path,
-                b"__tvm_ffi_run\0",
-                "__tvm_ffi_run",
-            )?
-        };
-
-        cache.insert(
-            kernel_uri.to_string(),
-            LoadedKernel {
-                _lib: kernel_lib,
-                run,
-            },
-        );
-        Ok(run)
-    }
-
-    unsafe fn resolve_fused_moe_kernel(
-        &self,
-        kernel_uri: &str,
-    ) -> Result<TVMFFISafeCallFn, FlashInferError> {
-        let mut cache = self
-            .fused_moe_kernel_cache
-            .lock()
-            .map_err(|_| FlashInferError::invalid_argument("fused moe cache lock is poisoned"))?;
-
-        if let Some(kernel) = cache.get(kernel_uri) {
-            return Ok(kernel.init);
+        if restore_code != 0 {
+            return Err(FlashInferError::invalid_argument(cuda_error_message(
+                fns,
+                restore_code,
+            )));
         }
-
-        let kernel_path =
-            extract_jit_kernel(&self.jit_cache_wheel_path, &self.artifact_dir, kernel_uri)?;
-
-        let kernel_lib =
-            unsafe { Library::open(Some(&kernel_path), libc::RTLD_NOW | libc::RTLD_LOCAL) }
-                .map_err(|e| FlashInferError::LibraryLoad {
-                    library: kernel_path.clone(),
-                    message: e.to_string(),
-                })?;
-
-        let init: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &kernel_lib,
-                &kernel_path,
-                b"__tvm_ffi_init\0",
-                "__tvm_ffi_init",
-            )?
-        };
-
-        cache.insert(
-            kernel_uri.to_string(),
-            LoadedFusedMoeKernel {
-                _lib: kernel_lib,
-                init,
-            },
-        );
-        Ok(init)
+        Ok(())
     }
 
     unsafe fn resolve_trtllm_gen_moe_sm100(&self) -> Result<TVMFFISafeCallFn, FlashInferError> {
@@ -1096,17 +760,11 @@ impl FlashInferRuntime {
             return Ok(kernel.fp8_block_scale_moe);
         }
 
-        let kernel_path = extract_jit_kernel(
-            &self.jit_cache_wheel_path,
-            &self.artifact_dir,
-            TRTLLM_GEN_MOE_SM100_URI,
-        )?;
-        let kernel_lib =
-            unsafe { Library::open(Some(&kernel_path), libc::RTLD_NOW | libc::RTLD_LOCAL) }
-                .map_err(|e| FlashInferError::LibraryLoad {
-                    library: kernel_path.clone(),
-                    message: e.to_string(),
-                })?;
+        let wheel = self.providers.get("sm100a").ok_or_else(|| {
+            FlashInferError::invalid_argument("missing pinned FlashInfer SM100a provider")
+        })?;
+        let kernel_path = wheel.extract(TRTLLM_GEN_MOE_SM100_URI)?;
+        let kernel_lib = open_kernel_library(&kernel_path, TRTLLM_GEN_MOE_SM100_URI)?;
 
         let fp8_block_scale_moe = unsafe {
             resolve_symbol(
@@ -1163,268 +821,24 @@ impl FlashInferRuntime {
         Ok(fp8_block_scale_moe)
     }
 
-    unsafe fn resolve_batch_prefill_kernel(
-        &self,
-        kernel_uri: &str,
-    ) -> Result<BatchPrefillKernelFns, FlashInferError> {
-        let mut cache = self.batch_prefill_kernel_cache.lock().map_err(|_| {
-            FlashInferError::invalid_argument("batch prefill cache lock is poisoned")
-        })?;
-
-        if let Some(kernel) = cache.get(kernel_uri) {
-            return Ok(kernel.fns);
-        }
-
-        let kernel_path =
-            extract_jit_kernel(&self.jit_cache_wheel_path, &self.artifact_dir, kernel_uri)?;
-
-        let kernel_lib =
-            unsafe { Library::open(Some(&kernel_path), libc::RTLD_NOW | libc::RTLD_LOCAL) }
-                .map_err(|e| FlashInferError::LibraryLoad {
-                    library: kernel_path.clone(),
-                    message: e.to_string(),
-                })?;
-
-        let plan: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &kernel_lib,
-                &kernel_path,
-                b"__tvm_ffi_plan\0",
-                "__tvm_ffi_plan",
-            )?
-        };
-        let ragged_run: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &kernel_lib,
-                &kernel_path,
-                b"__tvm_ffi_ragged_run\0",
-                "__tvm_ffi_ragged_run",
-            )?
-        };
-        let paged_run: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &kernel_lib,
-                &kernel_path,
-                b"__tvm_ffi_paged_run\0",
-                "__tvm_ffi_paged_run",
-            )?
-        };
-        let fns = BatchPrefillKernelFns {
-            plan,
-            ragged_run,
-            paged_run,
-        };
-
-        cache.insert(
-            kernel_uri.to_string(),
-            LoadedBatchPrefillKernel {
-                _lib: kernel_lib,
-                fns,
-            },
-        );
-        Ok(fns)
-    }
-
-    unsafe fn resolve_batch_decode_kernel(
-        &self,
-        kernel_uri: &str,
-    ) -> Result<BatchDecodeKernelFns, FlashInferError> {
-        let mut cache = self.batch_decode_kernel_cache.lock().map_err(|_| {
-            FlashInferError::invalid_argument("batch decode cache lock is poisoned")
-        })?;
-
-        if let Some(kernel) = cache.get(kernel_uri) {
-            return Ok(kernel.fns);
-        }
-
-        let kernel_path =
-            extract_jit_kernel(&self.jit_cache_wheel_path, &self.artifact_dir, kernel_uri)?;
-
-        let kernel_lib =
-            unsafe { Library::open(Some(&kernel_path), libc::RTLD_NOW | libc::RTLD_LOCAL) }
-                .map_err(|e| FlashInferError::LibraryLoad {
-                    library: kernel_path.clone(),
-                    message: e.to_string(),
-                })?;
-
-        let plan: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &kernel_lib,
-                &kernel_path,
-                b"__tvm_ffi_plan\0",
-                "__tvm_ffi_plan",
-            )?
-        };
-        let run: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &kernel_lib,
-                &kernel_path,
-                b"__tvm_ffi_run\0",
-                "__tvm_ffi_run",
-            )?
-        };
-        let fns = BatchDecodeKernelFns { plan, run };
-
-        cache.insert(
-            kernel_uri.to_string(),
-            LoadedBatchDecodeKernel {
-                _lib: kernel_lib,
-                fns,
-            },
-        );
-        Ok(fns)
-    }
-
-    unsafe fn resolve_batch_mla_kernel(
-        &self,
-        kernel_uri: &str,
-    ) -> Result<BatchMlaKernelFns, FlashInferError> {
-        let mut cache = self
-            .batch_mla_kernel_cache
-            .lock()
-            .map_err(|_| FlashInferError::invalid_argument("batch MLA cache lock is poisoned"))?;
-
-        if let Some(kernel) = cache.get(kernel_uri) {
-            return Ok(kernel.fns);
-        }
-
-        let kernel_path =
-            extract_jit_kernel(&self.jit_cache_wheel_path, &self.artifact_dir, kernel_uri)?;
-
-        let kernel_lib =
-            unsafe { Library::open(Some(&kernel_path), libc::RTLD_NOW | libc::RTLD_LOCAL) }
-                .map_err(|e| FlashInferError::LibraryLoad {
-                    library: kernel_path.clone(),
-                    message: e.to_string(),
-                })?;
-
-        let plan: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &kernel_lib,
-                &kernel_path,
-                b"__tvm_ffi_plan\0",
-                "__tvm_ffi_plan",
-            )?
-        };
-        let run: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &kernel_lib,
-                &kernel_path,
-                b"__tvm_ffi_run\0",
-                "__tvm_ffi_run",
-            )?
-        };
-        let fns = BatchMlaKernelFns { plan, run };
-
-        cache.insert(
-            kernel_uri.to_string(),
-            LoadedBatchMlaKernel {
-                _lib: kernel_lib,
-                fns,
-            },
-        );
-        Ok(fns)
-    }
-
     unsafe fn load(resolved: ResolvedRuntimeConfig) -> Result<Self, FlashInferError> {
-        let cubin_loader_config = resolve_cubin_loader_config(&resolved)?;
         let materialized_wheels = ensure_pinned_wheels_cached(&resolved)?;
-        let artifacts = extract_artifacts(&resolved, &materialized_wheels)?;
-
-        let tvmffi_lib = load_or_reuse_tvmffi(&artifacts.tvmffi_so_path)?;
-
-        let norm_lib = unsafe {
-            Library::open(
-                Some(&artifacts.norm_so_path),
-                libc::RTLD_NOW | libc::RTLD_LOCAL,
+        let artifact_dir = artifact_dir_for(&resolved)?;
+        let tvmffi_path = artifact_dir.join("libtvm_ffi.so");
+        extract_cached_artifact(&artifact_dir, &tvmffi_path, || {
+            extract_member_from_wheel_exact(
+                &materialized_wheels.tvmffi,
+                TVMFFI_SO_MEMBER,
+                &tvmffi_path,
             )
-        }
-        .map_err(|e| FlashInferError::LibraryLoad {
-            library: artifacts.norm_so_path.clone(),
-            message: e.to_string(),
         })?;
-
-        let gdn_prefill_sm90_lib = unsafe {
-            Library::open(
-                Some(&artifacts.gdn_prefill_sm90_so_path),
-                libc::RTLD_NOW | libc::RTLD_LOCAL,
-            )
-        }
-        .map_err(|e| FlashInferError::LibraryLoad {
-            library: artifacts.gdn_prefill_sm90_so_path.clone(),
-            message: e.to_string(),
-        })?;
-
-        let page_lib = unsafe {
-            Library::open(
-                Some(&artifacts.page_so_path),
-                libc::RTLD_NOW | libc::RTLD_LOCAL,
-            )
-        }
-        .map_err(|e| FlashInferError::LibraryLoad {
-            library: artifacts.page_so_path.clone(),
-            message: e.to_string(),
-        })?;
-
-        let sampling_lib = unsafe {
-            Library::open(
-                Some(&artifacts.sampling_so_path),
-                libc::RTLD_NOW | libc::RTLD_LOCAL,
-            )
-        }
-        .map_err(|e| FlashInferError::LibraryLoad {
-            library: artifacts.sampling_so_path.clone(),
-            message: e.to_string(),
-        })?;
-
-        let topk_lib = unsafe {
-            Library::open(
-                Some(&artifacts.topk_so_path),
-                libc::RTLD_NOW | libc::RTLD_LOCAL,
-            )
-        }
-        .map_err(|e| FlashInferError::LibraryLoad {
-            library: artifacts.topk_so_path.clone(),
-            message: e.to_string(),
-        })?;
-
-        let trtllm_comm_lib = unsafe {
-            Library::open(
-                Some(&artifacts.trtllm_comm_so_path),
-                libc::RTLD_NOW | libc::RTLD_LOCAL,
-            )
-        }
-        .map_err(|e| FlashInferError::LibraryLoad {
-            library: artifacts.trtllm_comm_so_path.clone(),
-            message: e.to_string(),
-        })?;
-
-        let fp4_quantization_sm120f_lib = unsafe {
-            Library::open(
-                Some(&artifacts.fp4_quantization_sm120f_so_path),
-                libc::RTLD_NOW | libc::RTLD_LOCAL,
-            )
-        }
-        .map_err(|e| FlashInferError::LibraryLoad {
-            library: artifacts.fp4_quantization_sm120f_so_path.clone(),
-            message: e.to_string(),
-        })?;
-
-        let fp4_gemm_sm120_lib = unsafe {
-            Library::open(
-                Some(&artifacts.fp4_gemm_sm120_so_path),
-                libc::RTLD_NOW | libc::RTLD_LOCAL,
-            )
-        }
-        .map_err(|e| FlashInferError::LibraryLoad {
-            library: artifacts.fp4_gemm_sm120_so_path.clone(),
-            message: e.to_string(),
-        })?;
+        let tvmffi_lib = load_or_reuse_tvmffi(&tvmffi_path)?;
+        let cubin_loader_config = resolve_cubin_loader_config(&resolved)?;
 
         let tvmffi_get_version: TVMFFIGetVersionFn = unsafe {
             resolve_symbol(
                 &tvmffi_lib,
-                &artifacts.tvmffi_so_path,
+                &tvmffi_path,
                 b"TVMFFIGetVersion\0",
                 "TVMFFIGetVersion",
             )?
@@ -1433,7 +847,7 @@ impl FlashInferRuntime {
         let tvmffi_env_set_stream: TVMFFIEnvSetStreamFn = unsafe {
             resolve_symbol(
                 &tvmffi_lib,
-                &artifacts.tvmffi_so_path,
+                &tvmffi_path,
                 b"TVMFFIEnvSetStream\0",
                 "TVMFFIEnvSetStream",
             )?
@@ -1443,7 +857,7 @@ impl FlashInferRuntime {
             TVMFFIEnvSetDLPackManagedTensorAllocatorFn = unsafe {
             resolve_symbol(
                 &tvmffi_lib,
-                &artifacts.tvmffi_so_path,
+                &tvmffi_path,
                 b"TVMFFIEnvSetDLPackManagedTensorAllocator\0",
                 "TVMFFIEnvSetDLPackManagedTensorAllocator",
             )?
@@ -1452,7 +866,7 @@ impl FlashInferRuntime {
         let tvmffi_error_move_from_raised: TVMFFIErrorMoveFromRaisedFn = unsafe {
             resolve_symbol(
                 &tvmffi_lib,
-                &artifacts.tvmffi_so_path,
+                &tvmffi_path,
                 b"TVMFFIErrorMoveFromRaised\0",
                 "TVMFFIErrorMoveFromRaised",
             )?
@@ -1461,7 +875,7 @@ impl FlashInferRuntime {
         let tvmffi_object_dec_ref: TVMFFIObjectDecRefFn = unsafe {
             resolve_symbol(
                 &tvmffi_lib,
-                &artifacts.tvmffi_so_path,
+                &tvmffi_path,
                 b"TVMFFIObjectDecRef\0",
                 "TVMFFIObjectDecRef",
             )?
@@ -1470,7 +884,7 @@ impl FlashInferRuntime {
         let tvmffi_function_get_global: TVMFFIFunctionGetGlobalFn = unsafe {
             resolve_symbol(
                 &tvmffi_lib,
-                &artifacts.tvmffi_so_path,
+                &tvmffi_path,
                 b"TVMFFIFunctionGetGlobal\0",
                 "TVMFFIFunctionGetGlobal",
             )?
@@ -1479,7 +893,7 @@ impl FlashInferRuntime {
         let tvmffi_function_call: TVMFFIFunctionCallFn = unsafe {
             resolve_symbol(
                 &tvmffi_lib,
-                &artifacts.tvmffi_so_path,
+                &tvmffi_path,
                 b"TVMFFIFunctionCall\0",
                 "TVMFFIFunctionCall",
             )?
@@ -1488,7 +902,7 @@ impl FlashInferRuntime {
         let tvmffi_string_from_byte_array: TVMFFIStringFromByteArrayFn = unsafe {
             resolve_symbol(
                 &tvmffi_lib,
-                &artifacts.tvmffi_so_path,
+                &tvmffi_path,
                 b"TVMFFIStringFromByteArray\0",
                 "TVMFFIStringFromByteArray",
             )?
@@ -1497,227 +911,10 @@ impl FlashInferRuntime {
         let tvmffi_tensor_from_dlpack_versioned: TVMFFITensorFromDLPackVersionedFn = unsafe {
             resolve_symbol(
                 &tvmffi_lib,
-                &artifacts.tvmffi_so_path,
+                &tvmffi_path,
                 b"TVMFFITensorFromDLPackVersioned\0",
                 "TVMFFITensorFromDLPackVersioned",
             )?
-        };
-
-        let tvmffi_tensor_to_dlpack_versioned: TVMFFITensorToDLPackVersionedFn = unsafe {
-            resolve_symbol(
-                &tvmffi_lib,
-                &artifacts.tvmffi_so_path,
-                b"TVMFFITensorToDLPackVersioned\0",
-                "TVMFFITensorToDLPackVersioned",
-            )?
-        };
-
-        let tvm_ffi_gemma_rmsnorm: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &norm_lib,
-                &artifacts.norm_so_path,
-                b"__tvm_ffi_gemma_rmsnorm\0",
-                "__tvm_ffi_gemma_rmsnorm",
-            )?
-        };
-
-        let tvm_ffi_gemma_fused_add_rmsnorm: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &norm_lib,
-                &artifacts.norm_so_path,
-                b"__tvm_ffi_gemma_fused_add_rmsnorm\0",
-                "__tvm_ffi_gemma_fused_add_rmsnorm",
-            )?
-        };
-
-        let tvm_ffi_rmsnorm: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &norm_lib,
-                &artifacts.norm_so_path,
-                b"__tvm_ffi_rmsnorm\0",
-                "__tvm_ffi_rmsnorm",
-            )?
-        };
-
-        let tvm_ffi_gdn_prefill: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &gdn_prefill_sm90_lib,
-                &artifacts.gdn_prefill_sm90_so_path,
-                b"__tvm_ffi_gdn_prefill\0",
-                "__tvm_ffi_gdn_prefill",
-            )?
-        };
-
-        let tvm_ffi_append_paged_kv_cache: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &page_lib,
-                &artifacts.page_so_path,
-                b"__tvm_ffi_append_paged_kv_cache\0",
-                "__tvm_ffi_append_paged_kv_cache",
-            )?
-        };
-
-        let tvm_ffi_append_paged_mla_kv_cache: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &page_lib,
-                &artifacts.page_so_path,
-                b"__tvm_ffi_append_paged_mla_kv_cache\0",
-                "__tvm_ffi_append_paged_mla_kv_cache",
-            )?
-        };
-
-        let tvm_ffi_trtllm_allreduce_fusion: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &trtllm_comm_lib,
-                &artifacts.trtllm_comm_so_path,
-                b"__tvm_ffi_trtllm_allreduce_fusion\0",
-                "__tvm_ffi_trtllm_allreduce_fusion",
-            )?
-        };
-
-        let tvm_ffi_trtllm_lamport_initialize: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &trtllm_comm_lib,
-                &artifacts.trtllm_comm_so_path,
-                b"__tvm_ffi_trtllm_lamport_initialize\0",
-                "__tvm_ffi_trtllm_lamport_initialize",
-            )?
-        };
-
-        let tvm_ffi_radix_topk: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &topk_lib,
-                &artifacts.topk_so_path,
-                b"__tvm_ffi_radix_topk\0",
-                "__tvm_ffi_radix_topk",
-            )?
-        };
-
-        let tvm_ffi_fp4_quantize: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &fp4_quantization_sm120f_lib,
-                &artifacts.fp4_quantization_sm120f_so_path,
-                b"__tvm_ffi_fp4_quantize\0",
-                "__tvm_ffi_fp4_quantize",
-            )?
-        };
-
-        let tvm_ffi_block_scale_interleave_sm100: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &fp4_quantization_sm120f_lib,
-                &artifacts.fp4_quantization_sm120f_so_path,
-                b"__tvm_ffi_block_scale_interleave_sm100\0",
-                "__tvm_ffi_block_scale_interleave_sm100",
-            )?
-        };
-
-        let tvm_ffi_fp4_gemm: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &fp4_gemm_sm120_lib,
-                &artifacts.fp4_gemm_sm120_so_path,
-                b"__tvm_ffi_fp4_gemm\0",
-                "__tvm_ffi_fp4_gemm",
-            )?
-        };
-
-        let tvm_ffi_fp4_gemm_tactic_num: TVMFFISafeCallFn = unsafe {
-            resolve_symbol(
-                &fp4_gemm_sm120_lib,
-                &artifacts.fp4_gemm_sm120_so_path,
-                b"__tvm_ffi_fp4_gemm_tactic_num\0",
-                "__tvm_ffi_fp4_gemm_tactic_num",
-            )?
-        };
-
-        let sampling_fns = SamplingKernelFns {
-            softmax: unsafe {
-                resolve_symbol(
-                    &sampling_lib,
-                    &artifacts.sampling_so_path,
-                    b"__tvm_ffi_softmax\0",
-                    "__tvm_ffi_softmax",
-                )?
-            },
-            sampling_from_probs: unsafe {
-                resolve_symbol(
-                    &sampling_lib,
-                    &artifacts.sampling_so_path,
-                    b"__tvm_ffi_sampling_from_probs\0",
-                    "__tvm_ffi_sampling_from_probs",
-                )?
-            },
-            sampling_from_logits: unsafe {
-                resolve_symbol(
-                    &sampling_lib,
-                    &artifacts.sampling_so_path,
-                    b"__tvm_ffi_sampling_from_logits\0",
-                    "__tvm_ffi_sampling_from_logits",
-                )?
-            },
-            top_p_sampling_from_probs: unsafe {
-                resolve_symbol(
-                    &sampling_lib,
-                    &artifacts.sampling_so_path,
-                    b"__tvm_ffi_top_p_sampling_from_probs\0",
-                    "__tvm_ffi_top_p_sampling_from_probs",
-                )?
-            },
-            top_k_sampling_from_probs: unsafe {
-                resolve_symbol(
-                    &sampling_lib,
-                    &artifacts.sampling_so_path,
-                    b"__tvm_ffi_top_k_sampling_from_probs\0",
-                    "__tvm_ffi_top_k_sampling_from_probs",
-                )?
-            },
-            min_p_sampling_from_probs: unsafe {
-                resolve_symbol(
-                    &sampling_lib,
-                    &artifacts.sampling_so_path,
-                    b"__tvm_ffi_min_p_sampling_from_probs\0",
-                    "__tvm_ffi_min_p_sampling_from_probs",
-                )?
-            },
-            top_k_top_p_sampling_from_probs: unsafe {
-                resolve_symbol(
-                    &sampling_lib,
-                    &artifacts.sampling_so_path,
-                    b"__tvm_ffi_top_k_top_p_sampling_from_probs\0",
-                    "__tvm_ffi_top_k_top_p_sampling_from_probs",
-                )?
-            },
-            top_p_renorm_probs: unsafe {
-                resolve_symbol(
-                    &sampling_lib,
-                    &artifacts.sampling_so_path,
-                    b"__tvm_ffi_top_p_renorm_probs\0",
-                    "__tvm_ffi_top_p_renorm_probs",
-                )?
-            },
-            top_k_renorm_probs: unsafe {
-                resolve_symbol(
-                    &sampling_lib,
-                    &artifacts.sampling_so_path,
-                    b"__tvm_ffi_top_k_renorm_probs\0",
-                    "__tvm_ffi_top_k_renorm_probs",
-                )?
-            },
-            top_k_mask_logits: unsafe {
-                resolve_symbol(
-                    &sampling_lib,
-                    &artifacts.sampling_so_path,
-                    b"__tvm_ffi_top_k_mask_logits\0",
-                    "__tvm_ffi_top_k_mask_logits",
-                )?
-            },
-            chain_speculative_sampling: unsafe {
-                resolve_symbol(
-                    &sampling_lib,
-                    &artifacts.sampling_so_path,
-                    b"__tvm_ffi_chain_speculative_sampling\0",
-                    "__tvm_ffi_chain_speculative_sampling",
-                )?
-            },
         };
 
         let mut version = TVMFFIVersion {
@@ -1728,7 +925,10 @@ impl FlashInferRuntime {
         // SAFETY: symbol resolved from c_api ABI and pointer is valid.
         unsafe { tvmffi_get_version(&mut version as *mut _) };
 
-        if version.major != EXPECTED_TVMFFI_MAJOR || version.minor != EXPECTED_TVMFFI_MINOR {
+        if version.major != EXPECTED_TVMFFI_MAJOR
+            || version.minor != EXPECTED_TVMFFI_MINOR
+            || version.patch < MIN_TVMFFI_PATCH
+        {
             return Err(FlashInferError::AbiVersionMismatch {
                 found_major: version.major,
                 found_minor: version.minor,
@@ -1752,17 +952,23 @@ impl FlashInferRuntime {
 
         Ok(Self {
             resolved,
-            jit_cache_wheel_path: materialized_wheels.jit_cache_wheel_path,
-            artifact_dir: artifacts.artifact_dir,
+            providers: materialized_wheels
+                .providers
+                .into_iter()
+                .map(|(tag, path)| {
+                    let wheel = KernelWheel::new(
+                        path,
+                        artifact_dir.join(tag),
+                        format!("flashinfer_jit_cache/providers/{tag}/jit_cache"),
+                    );
+                    (tag, wheel)
+                })
+                .collect(),
+            device_providers: Mutex::new(HashMap::new()),
+            fp4_quantization_override: env::var_os(ENV_FP4_QUANTIZATION_SO)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
             _tvmffi_lib: tvmffi_lib,
-            _norm_lib: norm_lib,
-            _gdn_prefill_sm90_lib: gdn_prefill_sm90_lib,
-            _page_lib: page_lib,
-            _sampling_lib: sampling_lib,
-            _topk_lib: topk_lib,
-            _trtllm_comm_lib: trtllm_comm_lib,
-            _fp4_quantization_sm120f_lib: fp4_quantization_sm120f_lib,
-            _fp4_gemm_sm120_lib: fp4_gemm_sm120_lib,
             _tvmffi_get_version: tvmffi_get_version,
             tvmffi_env_set_stream,
             tvmffi_error_move_from_raised,
@@ -1771,27 +977,6 @@ impl FlashInferRuntime {
             tvmffi_function_call,
             tvmffi_string_from_byte_array,
             tvmffi_tensor_from_dlpack_versioned,
-            tvmffi_tensor_to_dlpack_versioned,
-            tvm_ffi_rmsnorm,
-            tvm_ffi_gemma_rmsnorm,
-            tvm_ffi_gemma_fused_add_rmsnorm,
-            tvm_ffi_gdn_prefill,
-            tvm_ffi_append_paged_kv_cache,
-            tvm_ffi_append_paged_mla_kv_cache,
-            tvm_ffi_trtllm_allreduce_fusion,
-            tvm_ffi_trtllm_lamport_initialize,
-            tvm_ffi_radix_topk,
-            tvm_ffi_fp4_quantize,
-            tvm_ffi_block_scale_interleave_sm100,
-            tvm_ffi_fp4_gemm,
-            tvm_ffi_fp4_gemm_tactic_num,
-            sampling_fns,
-            single_prefill_kernel_cache: Mutex::new(HashMap::new()),
-            batch_prefill_kernel_cache: Mutex::new(HashMap::new()),
-            single_decode_kernel_cache: Mutex::new(HashMap::new()),
-            batch_decode_kernel_cache: Mutex::new(HashMap::new()),
-            batch_mla_kernel_cache: Mutex::new(HashMap::new()),
-            fused_moe_kernel_cache: Mutex::new(HashMap::new()),
             trtllm_gen_moe_kernel: Mutex::new(None),
             cubin_loader_config,
         })
@@ -1844,6 +1029,26 @@ unsafe fn resolve_symbol<T: Copy>(
     Ok(*symbol)
 }
 
+fn open_kernel_library(path: &Path, uri: &str) -> Result<Library, FlashInferError> {
+    // Linux v0.7.8 FA2 dispatch references an uninstantiated tile-32 branch.
+    // Resolve only called branches, as TVM-FFI does. Both FA2 planners verify
+    // the selected tile against the wheel before exposing a runnable plan.
+    let binding =
+        if uri.starts_with("batch_prefill_with_kv_cache_") && uri.ends_with("_kv_stride_equal") {
+            libc::RTLD_LAZY
+        } else {
+            libc::RTLD_NOW
+        };
+    // SAFETY: kernels are loaded from checksum-verified wheels or the caller's
+    // explicit NVFP4 library override.
+    unsafe { Library::open(Some(path), binding | libc::RTLD_LOCAL) }.map_err(|error| {
+        FlashInferError::LibraryLoad {
+            library: path.to_path_buf(),
+            message: error.to_string(),
+        }
+    })
+}
+
 fn load_or_reuse_tvmffi(path: &Path) -> Result<Library, FlashInferError> {
     let process = Library::this();
     // Reuse a TVM FFI runtime that another kernel stack intentionally made
@@ -1877,6 +1082,26 @@ fn cuda_runtime_fns() -> Result<&'static CudaRuntimeFns, String> {
         .map_err(Clone::clone)
 }
 
+fn cuda_compute_capability(device_id: i32) -> Result<(c_int, c_int), FlashInferError> {
+    let fns = cuda_runtime_fns().map_err(FlashInferError::invalid_argument)?;
+    let query = |attr| {
+        let mut value = 0;
+        // SAFETY: CUDA validates the device ordinal and writes one integer.
+        let code = unsafe { (fns.device_get_attribute)(&mut value, attr, device_id) };
+        if code != 0 {
+            return Err(FlashInferError::invalid_argument(format!(
+                "failed to query compute capability for CUDA device {device_id}: {}",
+                cuda_error_message(fns, code),
+            )));
+        }
+        Ok(value)
+    };
+    Ok((
+        query(CUDA_COMPUTE_CAPABILITY_MAJOR)?,
+        query(CUDA_COMPUTE_CAPABILITY_MINOR)?,
+    ))
+}
+
 unsafe fn load_cuda_runtime_fns() -> Result<CudaRuntimeFns, String> {
     // Keep an explicit handle because cudarc uses the driver API and does not make CUDA Runtime
     // symbols globally visible. FlashInfer's shared objects are deliberately loaded RTLD_LOCAL.
@@ -1900,6 +1125,14 @@ unsafe fn load_cuda_runtime_fns() -> Result<CudaRuntimeFns, String> {
             &runtime_lib,
             "cudaGetDevice",
             b"cudaGetDevice\0",
+        )?
+    };
+    // SAFETY: symbol signature matches CUDA Runtime API.
+    let device_get_attribute = unsafe {
+        resolve_runtime_symbol::<CudaDeviceGetAttributeFn>(
+            &runtime_lib,
+            "cudaDeviceGetAttribute",
+            b"cudaDeviceGetAttribute\0",
         )?
     };
     // SAFETY: symbol signatures match CUDA Runtime API.
@@ -1931,7 +1164,7 @@ unsafe fn load_cuda_runtime_fns() -> Result<CudaRuntimeFns, String> {
             .ok()
             .map(|symbol| *symbol)
     };
-    // SAFETY: symbol signature matches the CUDA Runtime API.
+    // SAFETY: symbol signature matches CUDA Runtime API.
     let memcpy_async = unsafe {
         resolve_runtime_symbol::<CudaMemcpyAsyncFn>(
             &runtime_lib,
@@ -1939,7 +1172,7 @@ unsafe fn load_cuda_runtime_fns() -> Result<CudaRuntimeFns, String> {
             b"cudaMemcpyAsync\0",
         )?
     };
-
+    // SAFETY: symbol signature matches the CUDA Runtime API.
     Ok(CudaRuntimeFns {
         _lib: runtime_lib,
         malloc,
@@ -1947,6 +1180,7 @@ unsafe fn load_cuda_runtime_fns() -> Result<CudaRuntimeFns, String> {
         malloc_async,
         free_async,
         get_device,
+        device_get_attribute,
         set_device,
         get_error_string,
         memcpy_async,
@@ -2561,151 +1795,6 @@ fn safe_cubin_relative_path(name: &str) -> Result<PathBuf, FlashInferError> {
     Ok(path.to_path_buf())
 }
 
-fn extract_artifacts(
-    resolved: &ResolvedRuntimeConfig,
-    materialized_wheels: &MaterializedWheels,
-) -> Result<ExtractedArtifacts, FlashInferError> {
-    let artifact_dir = artifact_dir_for(resolved)?;
-
-    let lock_path = artifact_dir.join(".extract.lock");
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|e| FlashInferError::CacheLock {
-            path: lock_path.clone(),
-            source: e,
-        })?;
-    lock_file
-        .lock_exclusive()
-        .map_err(|e| FlashInferError::CacheLock {
-            path: lock_path.clone(),
-            source: e,
-        })?;
-
-    let norm_so_path = artifact_dir.join("norm.so");
-    if !norm_so_path.exists() {
-        extract_member_from_wheel_by_suffix(
-            &materialized_wheels.jit_cache_wheel_path,
-            FLASHINFER_NORM_SO_SUFFIX,
-            &norm_so_path,
-        )?;
-    }
-
-    let gdn_prefill_sm90_so_path = artifact_dir.join("gdn_prefill_sm90.so");
-    if !gdn_prefill_sm90_so_path.exists() {
-        extract_member_from_wheel_by_suffix(
-            &materialized_wheels.jit_cache_wheel_path,
-            FLASHINFER_GDN_PREFILL_SM90_SO_SUFFIX,
-            &gdn_prefill_sm90_so_path,
-        )?;
-    }
-
-    let page_so_path = artifact_dir.join("page.so");
-    if !page_so_path.exists() {
-        extract_member_from_wheel_by_suffix(
-            &materialized_wheels.jit_cache_wheel_path,
-            FLASHINFER_PAGE_SO_SUFFIX,
-            &page_so_path,
-        )?;
-    }
-
-    let sampling_so_path = artifact_dir.join("sampling.so");
-    if !sampling_so_path.exists() {
-        extract_member_from_wheel_by_suffix(
-            &materialized_wheels.jit_cache_wheel_path,
-            FLASHINFER_SAMPLING_SO_SUFFIX,
-            &sampling_so_path,
-        )?;
-    }
-
-    let topk_so_path = artifact_dir.join("topk.so");
-    if !topk_so_path.exists() {
-        extract_member_from_wheel_by_suffix(
-            &materialized_wheels.jit_cache_wheel_path,
-            FLASHINFER_TOPK_SO_SUFFIX,
-            &topk_so_path,
-        )?;
-    }
-
-    let trtllm_comm_so_path = artifact_dir.join("trtllm_comm.so");
-    if !trtllm_comm_so_path.exists() {
-        extract_member_from_wheel_by_suffix(
-            &materialized_wheels.jit_cache_wheel_path,
-            FLASHINFER_TRTLLM_COMM_SO_SUFFIX,
-            &trtllm_comm_so_path,
-        )?;
-    }
-
-    let fp4_quantization_override = env::var_os(ENV_FP4_QUANTIZATION_SO)
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
-    // Use a distinct filename: the wheel hash is unchanged, so old SM120a extracts may exist.
-    let fp4_quantization_sm120f_so_path = fp4_quantization_override
-        .clone()
-        .unwrap_or_else(|| artifact_dir.join("fp4_quantization_sm120f.so"));
-    if fp4_quantization_override.is_none() && !fp4_quantization_sm120f_so_path.exists() {
-        extract_member_from_wheel_by_suffix(
-            &materialized_wheels.jit_cache_wheel_path,
-            FLASHINFER_FP4_QUANTIZATION_SM120F_SO_SUFFIX,
-            &fp4_quantization_sm120f_so_path,
-        )?;
-    }
-
-    let fp4_gemm_sm120_so_path = artifact_dir.join("fp4_gemm_cutlass_sm120.so");
-    if !fp4_gemm_sm120_so_path.exists() {
-        extract_member_from_wheel_by_suffix(
-            &materialized_wheels.jit_cache_wheel_path,
-            FLASHINFER_FP4_GEMM_SM120_SO_SUFFIX,
-            &fp4_gemm_sm120_so_path,
-        )?;
-    }
-
-    let tvmffi_so_path = artifact_dir.join("libtvm_ffi.so");
-    if !tvmffi_so_path.exists() {
-        extract_member_from_wheel_exact(
-            &materialized_wheels.tvmffi_wheel_path,
-            TVMFFI_SO_MEMBER,
-            &tvmffi_so_path,
-        )?;
-    }
-
-    let _ = lock_file.unlock();
-
-    Ok(ExtractedArtifacts {
-        artifact_dir,
-        norm_so_path,
-        gdn_prefill_sm90_so_path,
-        page_so_path,
-        sampling_so_path,
-        topk_so_path,
-        trtllm_comm_so_path,
-        fp4_quantization_sm120f_so_path,
-        fp4_gemm_sm120_so_path,
-        tvmffi_so_path,
-    })
-}
-
-fn pinned_flashinfer_jit_cache_wheel() -> PinnedWheelMetadata<'static> {
-    PinnedWheelMetadata {
-        logical_name: "flashinfer_jit_cache",
-        filename: PINNED_FLASHINFER_JIT_CACHE_WHEEL_FILENAME,
-        url: PINNED_FLASHINFER_JIT_CACHE_WHEEL_URL,
-        sha256_hex: PINNED_FLASHINFER_JIT_CACHE_WHEEL_SHA256,
-    }
-}
-
-fn pinned_apache_tvm_ffi_wheel() -> PinnedWheelMetadata<'static> {
-    PinnedWheelMetadata {
-        logical_name: "apache_tvm_ffi",
-        filename: PINNED_APACHE_TVM_FFI_WHEEL_FILENAME,
-        url: PINNED_APACHE_TVM_FFI_WHEEL_URL,
-        sha256_hex: PINNED_APACHE_TVM_FFI_WHEEL_SHA256,
-    }
-}
-
 fn ensure_pinned_wheels_cached(
     resolved: &ResolvedRuntimeConfig,
 ) -> Result<MaterializedWheels, FlashInferError> {
@@ -2719,20 +1808,16 @@ fn ensure_pinned_wheels_cached(
         .as_ref()
         .map(|seed_cache_dir| seed_cache_dir.join(WHEEL_CACHE_DIR_NAME));
 
-    let jit_cache_wheel_path = ensure_pinned_wheel_cached(
-        &primary_wheels_dir,
-        seed_wheels_dir.as_deref(),
-        pinned_flashinfer_jit_cache_wheel(),
-    )?;
-    let tvmffi_wheel_path = ensure_pinned_wheel_cached(
-        &primary_wheels_dir,
-        seed_wheels_dir.as_deref(),
-        pinned_apache_tvm_ffi_wheel(),
-    )?;
+    let materialize =
+        |wheel| ensure_pinned_wheel_cached(&primary_wheels_dir, seed_wheels_dir.as_deref(), wheel);
+    let mut providers = HashMap::new();
+    for &(tag, wheel) in PINNED_FLASHINFER_PROVIDERS {
+        providers.insert(tag, materialize(wheel)?);
+    }
 
     Ok(MaterializedWheels {
-        jit_cache_wheel_path,
-        tvmffi_wheel_path,
+        providers,
+        tvmffi: materialize(PINNED_APACHE_TVM_FFI)?,
     })
 }
 
@@ -2958,26 +2043,19 @@ fn write_wheel_from_reader<R: Read>(
     }
 }
 
-fn extract_jit_kernel(
-    jit_cache_wheel: &Path,
+fn extract_cached_artifact(
     artifact_dir: &Path,
-    kernel_uri: &str,
-) -> Result<PathBuf, FlashInferError> {
-    let member_suffix = format!("flashinfer_jit_cache/jit_cache/{kernel_uri}/{kernel_uri}.so");
-    let output_path = artifact_dir
-        .join("jit_cache")
-        .join(kernel_uri)
-        .join(format!("{kernel_uri}.so"));
-
-    if output_path.exists() {
-        return Ok(output_path);
+    output: &Path,
+    extract: impl FnOnce() -> Result<(), FlashInferError>,
+) -> Result<(), FlashInferError> {
+    if output.exists() {
+        return Ok(());
     }
 
-    fs::create_dir_all(artifact_dir).map_err(|e| FlashInferError::CreateCacheDir {
+    fs::create_dir_all(artifact_dir).map_err(|source| FlashInferError::CreateCacheDir {
         path: artifact_dir.to_path_buf(),
-        source: e,
+        source,
     })?;
-
     let lock_path = artifact_dir.join(".extract.lock");
     let lock_file = OpenOptions::new()
         .create(true)
@@ -2985,23 +2063,21 @@ fn extract_jit_kernel(
         .write(true)
         .truncate(false)
         .open(&lock_path)
-        .map_err(|e| FlashInferError::CacheLock {
+        .map_err(|source| FlashInferError::CacheLock {
             path: lock_path.clone(),
-            source: e,
+            source,
         })?;
     lock_file
         .lock_exclusive()
-        .map_err(|e| FlashInferError::CacheLock {
-            path: lock_path.clone(),
-            source: e,
+        .map_err(|source| FlashInferError::CacheLock {
+            path: lock_path,
+            source,
         })?;
 
-    if !output_path.exists() {
-        extract_member_from_wheel_by_suffix(jit_cache_wheel, &member_suffix, &output_path)?;
+    if !output.exists() {
+        extract()?;
     }
-
-    let _ = lock_file.unlock();
-    Ok(output_path)
+    Ok(())
 }
 
 fn artifact_dir_for(resolved: &ResolvedRuntimeConfig) -> Result<PathBuf, FlashInferError> {
@@ -3021,13 +2097,15 @@ fn artifact_dir_for(resolved: &ResolvedRuntimeConfig) -> Result<PathBuf, FlashIn
 
 fn artifact_hash() -> String {
     let mut hasher = Sha256::new();
-    hasher.update(PINNED_FLASHINFER_JIT_CACHE_WHEEL_SHA256.as_bytes());
-    hasher.update(PINNED_APACHE_TVM_FFI_WHEEL_SHA256.as_bytes());
+    for &(_, wheel) in PINNED_FLASHINFER_PROVIDERS {
+        hasher.update(wheel.sha256_hex);
+    }
+    hasher.update(PINNED_APACHE_TVM_FFI.sha256_hex);
     format!("{:x}", hasher.finalize())
 }
 
 fn sha256_file_hex(path: &Path, wheel: &'static str) -> Result<String, FlashInferError> {
-    // Hashing the ~1.8 GiB JIT-cache wheel with `sha2` takes over 100 seconds
+    // Hashing large provider wheels with `sha2` can take tens of seconds
     // in debug builds. Prefer the host's optimized `sha256sum` executable so
     // non-release test and development builds do not pay that cost.
     if let Some(program) = host_sha256sum() {
@@ -3362,10 +2440,34 @@ mod tests {
     #[test]
     fn artifact_hash_is_deterministic_from_pinned_shas() {
         let mut hasher = Sha256::new();
-        hasher.update(PINNED_FLASHINFER_JIT_CACHE_WHEEL_SHA256.as_bytes());
-        hasher.update(PINNED_APACHE_TVM_FFI_WHEEL_SHA256.as_bytes());
+        for &(_, wheel) in PINNED_FLASHINFER_PROVIDERS {
+            hasher.update(wheel.sha256_hex);
+        }
+        hasher.update(PINNED_APACHE_TVM_FFI.sha256_hex);
         let expected = format!("{:x}", hasher.finalize());
         assert_eq!(artifact_hash(), expected);
+    }
+
+    #[test]
+    fn provider_selection_distinguishes_gpu_architectures() {
+        for (major, minor, expected) in [
+            (8, 0, "sm80"),
+            (8, 6, "sm80"),
+            (8, 7, "sm80"),
+            (8, 9, "sm89"),
+            (9, 0, "sm90a"),
+            (10, 0, "sm100a"),
+            (10, 3, "sm103a"),
+            (11, 0, "sm110a"),
+            (12, 0, "sm120f"),
+            (12, 1, "sm121a"),
+        ] {
+            assert_eq!(
+                provider_for_compute_capability(major, minor),
+                Some(expected)
+            );
+        }
+        assert_eq!(provider_for_compute_capability(10, 7), None);
     }
 
     #[test]
@@ -3805,7 +2907,10 @@ mod tests {
             return;
         }
 
-        let runtime = FlashInferRuntime::global().expect("initialize runtime");
+        let runtime = {
+            let _guard = ENV_TEST_LOCK.lock().expect("env lock");
+            FlashInferRuntime::global().expect("initialize runtime")
+        };
 
         let mut out_shape = [2_i64, 4_i64];
         let mut out_strides = [4_i64, 1_i64];
@@ -3876,7 +2981,7 @@ mod tests {
 
         let err = unsafe {
             runtime
-                .call_gemma_rmsnorm(args.as_ptr(), args.len() as i32, &mut result as *mut _)
+                .call_kernel(0, "norm", "__tvm_ffi_gemma_rmsnorm", &args, &mut result)
                 .expect_err("expected rank mismatch error")
         };
 

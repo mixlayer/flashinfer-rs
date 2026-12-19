@@ -300,7 +300,7 @@ pub fn nvfp4_gemm_tactic_num() -> Result<i64, FlashInferError> {
     let mut result = any_none();
     // SAFETY: the loaded TVM-FFI function accepts no arguments and writes one
     // integer result into the caller-owned result slot.
-    unsafe { runtime.call_fp4_gemm_tactic_num(&mut result)? };
+    runtime.call_fp4_gemm_tactic_num(&mut result)?;
     if result.type_index != KTVM_FFI_INT {
         return invalid("fp4_gemm_tactic_num returned a non-integer result");
     }
@@ -562,7 +562,7 @@ fn quantize_args(
     output: &DLTensor,
     output_scale: &DLTensor,
     enable_pdl: bool,
-) -> [TVMFFIAny; 10] {
+) -> [TVMFFIAny; 11] {
     [
         any_dltensor_ptr(input),
         any_dltensor_ptr(global_scale),
@@ -576,6 +576,7 @@ fn quantize_args(
         // Our global_scale contract supplies the quantization multiplier.
         any_bool(false),
         any_bool(enable_pdl),
+        any_i64(0), // kNVFP44Over6Standard in nvfp4Recipe.h
     ]
 }
 
@@ -600,7 +601,12 @@ unsafe fn quantize_with_runtime(
     );
     unsafe {
         call_on_stream(runtime, params.input.device_id, params.stream, |result| {
-            runtime.call_fp4_quantize(args.as_ptr(), args.len() as i32, result)
+            runtime.call_fp4_quantization(
+                params.input.device_id,
+                "__tvm_ffi_fp4_quantize",
+                &args,
+                result,
+            )
         })
     }
 }
@@ -616,7 +622,12 @@ unsafe fn interleave_with_runtime(
     let args = [any_dltensor_ptr(&input), any_dltensor_ptr(&output)];
     unsafe {
         call_on_stream(runtime, params.input.device_id, params.stream, |result| {
-            runtime.call_block_scale_interleave_sm100(args.as_ptr(), args.len() as i32, result)
+            runtime.call_fp4_quantization(
+                params.input.device_id,
+                "__tvm_ffi_block_scale_interleave_sm100",
+                &args,
+                result,
+            )
         })
     }
 }
@@ -661,7 +672,13 @@ unsafe fn gemm_with_runtime(
     ];
     unsafe {
         call_on_stream(runtime, params.input.device_id, params.stream, |result| {
-            runtime.call_fp4_gemm(args.as_ptr(), args.len() as i32, result)
+            runtime.call_kernel(
+                params.input.device_id,
+                "fp4_gemm_cutlass_sm120",
+                "__tvm_ffi_fp4_gemm",
+                &args,
+                result,
+            )
         })
     }
 }
@@ -670,7 +687,7 @@ unsafe fn call_on_stream(
     runtime: &FlashInferRuntime,
     device_id: i32,
     stream: *mut c_void,
-    call: impl FnOnce(*mut TVMFFIAny) -> Result<(), FlashInferError>,
+    call: impl FnOnce(&mut TVMFFIAny) -> Result<(), FlashInferError>,
 ) -> Result<(), FlashInferError> {
     let previous = unsafe { runtime.set_stream(device_id, stream)? };
     let mut result = any_none();
@@ -759,13 +776,14 @@ mod tests {
         });
         for pdl in [false, true] {
             let args = quantize_args(&tensor, &tensor, &tensor, &tensor, pdl);
-            assert_eq!(args.len(), 10);
+            assert_eq!(args.len(), 11);
             // These slots are constructed by any_i64/any_bool, so reading the
             // integer union member is valid and requires no tensor access.
             unsafe {
                 assert_eq!(args[4].value.v_int64, 16);
                 assert_eq!(args[8].value.v_int64, 0);
                 assert_eq!(args[9].value.v_int64, i64::from(pdl));
+                assert_eq!(args[10].value.v_int64, 0);
             }
         }
     }

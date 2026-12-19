@@ -47,7 +47,7 @@ pub enum FlashInferError {
     },
 
     #[error(
-        "unsupported TVM-FFI ABI version {found_major}.{found_minor}.{found_patch}; expected 0.1.x"
+        "unsupported TVM-FFI ABI version {found_major}.{found_minor}.{found_patch}; expected 0.1.11 or later within 0.1.x"
     )]
     AbiVersionMismatch {
         found_major: u32,
@@ -127,7 +127,7 @@ pub enum FlashInferError {
         found: String,
     },
 
-    #[error("CUDA device-to-device copy failed (code {code})")]
+    #[error("CUDA asynchronous copy failed (code {code})")]
     CudaCopy { code: i32 },
 }
 

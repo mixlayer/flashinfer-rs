@@ -55,7 +55,7 @@ impl FusedMoeActivationType {
             FusedMoeActivationType::Geglu => 4,
             FusedMoeActivationType::SwigluBias => 5,
             FusedMoeActivationType::Relu2 => 6,
-            FusedMoeActivationType::Identity => 7,
+            FusedMoeActivationType::Identity => 9,
         }
     }
 
@@ -455,7 +455,7 @@ unsafe fn fused_moe_with_runtime(
         Some(FusedMoeQuantization::DeepSeekFp8BlockScale(_))
     );
 
-    let init_args: [TVMFFIAny; 7] = [
+    let init_args: [TVMFFIAny; 9] = [
         any_dtype(dl_dtype_from_dtype(params.input.dtype)),
         any_dtype(dl_dtype_from_dtype(params.fc1_expert_weights.dtype)),
         any_dtype(dl_dtype_from_dtype(params.out.dtype)),
@@ -463,6 +463,8 @@ unsafe fn fused_moe_with_runtime(
         any_bool(false), // use_w4_group_scaling
         any_bool(false), // use_mxfp8_act_scaling
         any_bool(false), // use_packed_weights
+        any_bool(false), // use_fused_finalize
+        any_bool(false), // use_wfp4afp8_humming
     ];
     let mut module_result_owned = any_none();
 
@@ -474,11 +476,12 @@ unsafe fn fused_moe_with_runtime(
     let call_result = (|| -> Result<(), FlashInferError> {
         // SAFETY: argument packing follows TVMFFIAny ABI.
         unsafe {
-            runtime.call_fused_moe_init(
+            runtime.call_kernel(
+                params.input.device_id,
                 params.backend.kernel_uri(),
-                init_args.as_ptr(),
-                init_args.len() as i32,
-                &mut module_result_owned as *mut _,
+                "__tvm_ffi_init",
+                &init_args,
+                &mut module_result_owned,
             )?;
         }
 
@@ -715,7 +718,7 @@ unsafe fn fused_moe_with_runtime(
 
         // ABI: flashinfer/csrc/fused_moe/cutlass_backend/flashinfer_cutlass_fused_moe_binding.cu
         // (`run_moe`) and flashinfer/flashinfer/fused_moe/core.py.
-        let mut run_args: [TVMFFIAny; 25] = [
+        let mut run_args: [TVMFFIAny; 30] = [
             any_dltensor_ptr(&out_tensor),
             any_dltensor_ptr(&input_tensor),
             any_dltensor_ptr(&token_selected_experts_tensor),
@@ -729,6 +732,9 @@ unsafe fn fused_moe_with_runtime(
             any_none(),     // swiglu_alpha
             any_none(),     // swiglu_beta
             any_none(),     // swiglu_limit
+            any_none(),     // clamped_relu2_limit
+            any_none(),     // situ_beta
+            any_none(),     // situ_linear_beta
             any_bool(true), // swizzled_input_sf: upstream default; unused with input_sf=None
             any_i64(params.tp_size),
             any_i64(params.tp_rank),
@@ -741,6 +747,8 @@ unsafe fn fused_moe_with_runtime(
             profile_ids_any,
             any_bool(params.enable_pdl),
             any_i64(params.activation.as_i64()),
+            any_none(), // workspace_buffer
+            any_i64(0), // kNVFP44Over6Standard
         ];
         let mut run_result = any_none();
 

@@ -309,3 +309,79 @@ fn sampling_wheel_symbols_launch_smoke() {
         vec![2, 1]
     );
 }
+
+#[test]
+fn sampling_uses_rng_state_for_each_output_row() {
+    if !should_run_gpu_tests() {
+        eprintln!("skipping GPU smoke test (set FLASHINFER_RS_RUN_GPU_TESTS=1 to enable)");
+        return;
+    }
+
+    let ctx = CudaContext::new(0).expect("create CUDA context");
+    let stream = ctx.new_stream().expect("create stream");
+    let batch = 8;
+    let vocab = 512;
+    let probs = stream
+        .clone_htod(&vec![1.0_f32 / vocab as f32; batch * vocab])
+        .expect("copy uniform probabilities");
+    let shared_seed = stream.clone_htod(&[7_u64]).expect("copy broadcast seed");
+    let shared_offset = stream.clone_htod(&[0_u64]).expect("copy broadcast offset");
+    let row_seeds = stream
+        .clone_htod(&[7_u64, 8, 9, 10, 11, 12, 13, 14])
+        .expect("copy per-row seeds");
+    let row_offsets = stream
+        .clone_htod(&[0_u64; 8])
+        .expect("copy per-row offsets");
+    let mut output = stream
+        .alloc_zeros::<i32>(batch)
+        .expect("allocate token output");
+    let mut valid = stream
+        .alloc_zeros::<u8>(batch)
+        .expect("allocate validity output");
+    let mut sample = |random| {
+        sampling_from_probs_cudarc(
+            &stream,
+            &probs,
+            &mut output,
+            &mut valid,
+            batch,
+            vocab,
+            None,
+            random,
+        )
+        .expect("sample with device RNG arrays");
+        stream.clone_dtoh(&output).expect("copy sampled token IDs")
+    };
+    let broadcast =
+        sample(SamplingCudarcRandom::new(0, 0).with_arrays(&shared_seed, &shared_offset));
+    let per_row = sample(SamplingCudarcRandom::new(0, 0).with_arrays(&row_seeds, &row_offsets));
+    assert_eq!(broadcast[0], per_row[0]);
+    assert_ne!(&broadcast[1..], &per_row[1..]);
+}
+
+#[test]
+fn top_k_renorm_accepts_large_unnormalized_weights() {
+    if !should_run_gpu_tests() {
+        return;
+    }
+    let ctx = CudaContext::new(0).unwrap();
+    let stream = ctx.new_stream().unwrap();
+    // A full vocabulary with this total exceeds the fixed-point sum range.
+    let vocab = 248_320;
+    let weights = stream.clone_htod(&vec![32.0_f32; vocab]).unwrap();
+    let mut out = stream.alloc_zeros::<f32>(vocab).unwrap();
+    let mut workspace = stream.alloc_zeros::<u8>(SAMPLING_WORKSPACE_BYTES).unwrap();
+    top_k_renorm_probs_cudarc(
+        &stream,
+        &weights,
+        &mut out,
+        &mut workspace,
+        1,
+        vocab,
+        vocab as i64,
+        None,
+    )
+    .unwrap();
+    let out = stream.clone_dtoh(&out).unwrap();
+    assert!(out.iter().all(|p| (p * vocab as f32 - 1.0).abs() < 1e-5));
+}

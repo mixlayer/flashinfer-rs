@@ -13,6 +13,7 @@ pub const KTVM_FFI_DATA_TYPE: i32 = 5;
 pub const KTVM_FFI_DL_TENSOR_PTR: i32 = 7;
 pub const KTVM_FFI_STATIC_OBJECT_BEGIN: i32 = 64;
 pub const KTVM_FFI_TENSOR: i32 = 70;
+pub const KTVM_FFI_ARRAY: i32 = 71;
 
 #[cfg(test)]
 const KTVM_FFI_OBJECT_RVALUE_REF: i32 = 10;

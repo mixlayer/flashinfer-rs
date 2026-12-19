@@ -307,12 +307,13 @@ unsafe fn allreduce_with_runtime(
     let previous_stream = unsafe { runtime.set_stream(params.buffer.device_id, params.stream)? };
     let mut stream_guard =
         StreamRestoreGuard::new(runtime, params.buffer.device_id, previous_stream);
-    // SAFETY: argument order and values match FlashInfer v0.6.12's exported typed function.
+    // SAFETY: argument order and values match the exported FlashInfer typed function.
     let call_result = unsafe {
-        runtime.call_trtllm_allreduce_fusion(
-            args.as_ptr(),
-            args.len() as i32,
-            &mut result as *mut _,
+        runtime.call_trtllm_comm(
+            params.buffer.device_id,
+            "__tvm_ffi_trtllm_allreduce_fusion",
+            &args,
+            &mut result,
         )
     };
     let call_result = call_result.and_then(|()| validate_void_result(runtime, &result));
@@ -424,12 +425,13 @@ unsafe fn allreduce_residual_rmsnorm_with_runtime(
         unsafe { runtime.set_stream(params.allreduce_input.device_id, params.stream)? };
     let mut stream_guard =
         StreamRestoreGuard::new(runtime, params.allreduce_input.device_id, previous_stream);
-    // SAFETY: argument order and values match FlashInfer v0.6.12's exported typed function.
+    // SAFETY: argument order and values match the exported FlashInfer typed function.
     let call_result = unsafe {
-        runtime.call_trtllm_allreduce_fusion(
-            args.as_ptr(),
-            args.len() as i32,
-            &mut result as *mut _,
+        runtime.call_trtllm_comm(
+            params.allreduce_input.device_id,
+            "__tvm_ffi_trtllm_allreduce_fusion",
+            &args,
+            &mut result,
         )
     };
     let call_result = call_result.and_then(|()| validate_void_result(runtime, &result));
@@ -467,12 +469,13 @@ unsafe fn lamport_initialize_with_runtime(
     // SAFETY: TVM-FFI stream context is set for the validated CUDA device.
     let previous_stream = unsafe { runtime.set_stream(params.device_id, params.stream)? };
     let mut stream_guard = StreamRestoreGuard::new(runtime, params.device_id, previous_stream);
-    // SAFETY: argument order and values match FlashInfer v0.6.12's exported typed function.
+    // SAFETY: argument order and values match the exported FlashInfer typed function.
     let call_result = unsafe {
-        runtime.call_trtllm_lamport_initialize(
-            args.as_ptr(),
-            args.len() as i32,
-            &mut result as *mut _,
+        runtime.call_trtllm_comm(
+            params.device_id,
+            "__tvm_ffi_trtllm_lamport_initialize",
+            &args,
+            &mut result,
         )
     };
     let call_result = call_result.and_then(|()| validate_void_result(runtime, &result));
@@ -485,7 +488,7 @@ fn pack_allreduce_args(
     buffer: &DLTensor,
     workspace: &DLTensor,
     params: &TrtllmAllReduceBf16Params,
-) -> [TVMFFIAny; 21] {
+) -> [TVMFFIAny; 23] {
     [
         any_dltensor_ptr(buffer),
         any_i64(params.workspace.world_size),
@@ -508,6 +511,8 @@ fn pack_allreduce_args(
         any_none(),
         any_none(),
         any_none(),
+        any_none(), // block_quant_group_size
+        any_none(), // weight_bias
     ]
 }
 
@@ -520,7 +525,7 @@ fn pack_allreduce_residual_rmsnorm_args(
     norm_output: &DLTensor,
     rms_gamma: &DLTensor,
     params: &TrtllmAllReduceResidualRmsNormBf16Params,
-) -> [TVMFFIAny; 21] {
+) -> [TVMFFIAny; 23] {
     [
         any_dltensor_ptr(allreduce_input),
         any_i64(params.workspace.world_size),
@@ -543,6 +548,8 @@ fn pack_allreduce_residual_rmsnorm_args(
         any_f64(params.rms_epsilon),
         any_none(),
         any_none(),
+        any_none(), // block_quant_group_size
+        any_none(), // weight_bias
     ]
 }
 
@@ -1347,7 +1354,7 @@ mod tests {
         };
         let args = pack_allreduce_args(&buffer, &workspace, &params);
 
-        assert_eq!(args.len(), 21);
+        assert_eq!(args.len(), 23);
         assert_eq!(args[0].type_index, KTVM_FFI_DL_TENSOR_PTR);
         assert_eq!(args[1].type_index, KTVM_FFI_INT);
         assert_eq!(args[5].type_index, KTVM_FFI_DL_TENSOR_PTR);
@@ -1464,7 +1471,7 @@ mod tests {
             &params,
         );
 
-        assert_eq!(args.len(), 21);
+        assert_eq!(args.len(), 23);
         assert_eq!(args[0].type_index, KTVM_FFI_DL_TENSOR_PTR);
         assert_eq!(args[5].type_index, KTVM_FFI_DL_TENSOR_PTR);
         assert_eq!(args[10].type_index, KTVM_FFI_INT);
@@ -1478,6 +1485,8 @@ mod tests {
         assert_eq!(args[18].type_index, KTVM_FFI_FLOAT);
         assert_eq!(args[19].type_index, KTVM_FFI_NONE);
         assert_eq!(args[20].type_index, KTVM_FFI_NONE);
+        assert_eq!(args[21].type_index, KTVM_FFI_NONE);
+        assert_eq!(args[22].type_index, KTVM_FFI_NONE);
         // SAFETY: fields match the value constructors used by the fused ABI packer.
         unsafe {
             assert_eq!(args[10].value.v_int64, ALLREDUCE_RESIDUAL_RMSNORM_PATTERN);

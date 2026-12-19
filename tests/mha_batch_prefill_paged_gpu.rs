@@ -126,5 +126,17 @@ fn gpu_smoke_launch_batch_prefill_paged() {
     )
     .expect("run batch prefill paged");
 
-    stream.synchronize().expect("synchronize");
+    // The second request has one KV token. Each query head must recover
+    // that token's value from its own KV group, even in a mixed batch.
+    let out = stream.clone_dtoh(&out_dev).expect("read attention output");
+    let kv_token = paged_kv_indices_host[2] as usize * page_size;
+    for head in 0..num_qo_heads {
+        let kv_head = head / (num_qo_heads / num_kv_heads);
+        let src = (kv_token * num_kv_heads + kv_head) * head_dim_vo;
+        let dst = ((qo_total - 1) * num_qo_heads + head) * head_dim_vo;
+        assert_eq!(
+            &out[dst..dst + head_dim_vo],
+            &paged_v_host[src..src + head_dim_vo]
+        );
+    }
 }

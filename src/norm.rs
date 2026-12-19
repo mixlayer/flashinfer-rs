@@ -363,10 +363,12 @@ unsafe fn gemma_fused_add_rmsnorm_with_runtime(
         StreamRestoreGuard::new(runtime, params.input.device_id, previous_stream);
     // SAFETY: argument packing follows TVMFFIAny ABI.
     let call_result = unsafe {
-        runtime.call_gemma_fused_add_rmsnorm(
-            args.as_ptr(),
-            args.len() as i32,
-            &mut result as *mut _,
+        runtime.call_kernel(
+            params.input.device_id,
+            "norm",
+            "__tvm_ffi_gemma_fused_add_rmsnorm",
+            &args,
+            &mut result,
         )
     };
     let restore_result = restore_guard.restore_now();
@@ -441,8 +443,15 @@ unsafe fn rmsnorm_2d_with_runtime(
     let mut restore_guard =
         StreamRestoreGuard::new(runtime, params.input.device_id, previous_stream);
     // SAFETY: argument packing follows TVMFFIAny ABI.
-    let call_result =
-        unsafe { runtime.call_rmsnorm(args.as_ptr(), args.len() as i32, &mut result as *mut _) };
+    let call_result = unsafe {
+        runtime.call_kernel(
+            params.input.device_id,
+            "norm",
+            "__tvm_ffi_rmsnorm",
+            &args,
+            &mut result,
+        )
+    };
     let restore_result = restore_guard.restore_now();
 
     match (call_result, restore_result) {
@@ -519,8 +528,15 @@ unsafe fn rmsnorm_3d_with_runtime(
     let mut restore_guard =
         StreamRestoreGuard::new(runtime, params.input.device_id, previous_stream);
     // SAFETY: argument packing follows TVMFFIAny ABI.
-    let call_result =
-        unsafe { runtime.call_rmsnorm(args.as_ptr(), args.len() as i32, &mut result as *mut _) };
+    let call_result = unsafe {
+        runtime.call_kernel(
+            params.input.device_id,
+            "norm",
+            "__tvm_ffi_rmsnorm",
+            &args,
+            &mut result,
+        )
+    };
     let restore_result = restore_guard.restore_now();
 
     match (call_result, restore_result) {
@@ -594,7 +610,13 @@ unsafe fn gemma_rmsnorm_with_runtime(
         StreamRestoreGuard::new(runtime, params.input.device_id, previous_stream);
     // SAFETY: argument packing follows TVMFFIAny ABI.
     let call_result = unsafe {
-        runtime.call_gemma_rmsnorm(args.as_ptr(), args.len() as i32, &mut result as *mut _)
+        runtime.call_kernel(
+            params.input.device_id,
+            "norm",
+            "__tvm_ffi_gemma_rmsnorm",
+            &args,
+            &mut result,
+        )
     };
     let restore_result = restore_guard.restore_now();
 

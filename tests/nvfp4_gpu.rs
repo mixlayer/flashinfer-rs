@@ -2,8 +2,8 @@
 
 use cudarc::driver::CudaContext;
 use flashinfer_rs::{
-    NvFp4DType, nvfp4_gemm_cudarc, nvfp4_quantize_cudarc, nvfp4_scale_interleave_cudarc,
-    swizzled_scale_len,
+    NvFp4DType, nvfp4_gemm_cudarc, nvfp4_gemm_tactic_num, nvfp4_quantize_cudarc,
+    nvfp4_scale_interleave_cudarc, swizzled_scale_len,
 };
 
 fn should_run_gpu_tests() -> bool {
@@ -92,6 +92,8 @@ fn gpu_nvfp4_quantize_and_gemm_correctness() {
         return;
     }
 
+    // The target-specific SM121 build must resolve this without the SM120 wheel.
+    assert!(nvfp4_gemm_tactic_num().expect("read tactic count") > 0);
     let m = 2;
     let n = 128;
     let k = 128;

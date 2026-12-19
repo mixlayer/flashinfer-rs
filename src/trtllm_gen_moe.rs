@@ -4,16 +4,17 @@ use std::ffi::c_void;
 
 use crate::error::FlashInferError;
 use crate::ffi::{
-    DLDataType, DLDevice, DLManagedTensorVersioned, DLTensor, KDL_BFLOAT, KDL_CUDA, KDL_FLOAT,
-    KDL_FLOAT8_E4M3FN, KDL_INT, TVMFFIAny, TVMFFIObjectHandle, any_bool, any_dltensor_ptr, any_f64,
-    any_i64, any_none, any_object_handle,
+    DLDataType, DLDevice, DLTensor, KDL_BFLOAT, KDL_CUDA, KDL_FLOAT, KDL_FLOAT8_E4M3FN, KDL_INT,
+    TVMFFIAny, any_bool, any_dltensor_ptr, any_f64, any_i64, any_none,
 };
-use crate::runtime::FlashInferRuntime;
+use crate::runtime::{AnyObjectGuard, FlashInferRuntime, RawObjectGuard};
 
 const ARRAY_GLOBAL: &str = "ffi.Array";
+const ROUTING_FROM_LOGITS: i64 = 0;
 const DEEPSEEK_V3_ROUTING_METHOD: i64 = 2;
 const MAJOR_K_WEIGHT_LAYOUT: i64 = 0;
 const DEEPSEEK_FP8_QUANTIZATION: i64 = 1;
+const SWIGLU_ACTIVATION: i64 = 3;
 
 /// Dtype supported by the SM100 TensorRT-LLM Gen FP8 block-scale MoE binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,9 +161,7 @@ impl TrtllmGenFp8BlockScaleMoeSm100Params {
 
 /// Launches SM100 TensorRT-LLM Gen DeepSeek FP8 block-scale MoE.
 ///
-/// This function does not synchronize. The pinned FlashInfer 0.6.12 launcher returns an internally
-/// allocated BF16 tensor, so the binding enqueues a device-to-device copy into `params.out` on the
-/// same stream and releases the temporary allocation in stream order.
+/// The launcher writes BF16 results directly into `params.out` on the supplied CUDA stream.
 pub fn trtllm_gen_fp8_block_scale_moe_sm100(
     params: &TrtllmGenFp8BlockScaleMoeSm100Params,
 ) -> Result<(), FlashInferError> {
@@ -311,8 +310,12 @@ unsafe fn launch_with_runtime(
 
     let tactic = params.tactic.unwrap_or([-1, -1]);
     let tactic_array = unsafe { make_i64_array(runtime, &tactic)? };
-    let mut tactic_guard = AnyObjectGuard::new(runtime, &tactic_array);
-    let args: [TVMFFIAny; 25] = [
+    let _tactic_guard = AnyObjectGuard::new(runtime, &tactic_array);
+    let empty_array = unsafe { make_i64_array(runtime, &[])? };
+    let _empty_array_guard = AnyObjectGuard::new(runtime, &empty_array);
+    // See trtllm_fp8_block_scale_moe in csrc/trtllm_fused_moe_kernel_launcher.cu.
+    let args: [TVMFFIAny; 44] = [
+        any_i64(ROUTING_FROM_LOGITS),
         any_dltensor_ptr(&logits),
         any_dltensor_ptr(&empty_i32),
         any_dltensor_ptr(&empty_bf16),
@@ -323,11 +326,18 @@ unsafe fn launch_with_runtime(
         any_dltensor_ptr(&hidden_scale),
         any_dltensor_ptr(&fc1),
         any_dltensor_ptr(&fc1_scale),
+        any_none(), // gemm1_lora_delta
+        any_none(), // gemm1_bias
+        any_none(), // gemm1_alpha
+        any_none(), // gemm1_beta
+        any_none(), // gemm1_clamp_limit
         any_dltensor_ptr(&fc2),
         any_dltensor_ptr(&fc2_scale),
+        any_none(), // gemm2_bias
         any_dltensor_ptr(&out),
         any_i64(params.global_experts),
         any_i64(params.top_k),
+        any_i64(0), // num_fused_shared_experts
         any_i64(params.expert_groups),
         any_i64(params.topk_group),
         any_i64(params.fc2_weights.dim2),
@@ -337,52 +347,32 @@ unsafe fn launch_with_runtime(
         any_i64(DEEPSEEK_V3_ROUTING_METHOD),
         any_bool(false),
         any_i64(MAJOR_K_WEIGHT_LAYOUT),
+        any_bool(true), // do_finalize: write to caller-owned out
         any_bool(params.enable_pdl),
         tactic_array,
         any_i64(DEEPSEEK_FP8_QUANTIZATION),
+        any_i64(SWIGLU_ACTIVATION),
+        any_bool(true),  // norm_topk_prob
+        any_none(),      // routing_replay_out
+        empty_array,     // da_routing_metadata
+        empty_array,     // da_body_workspace
+        any_bool(false), // is_da_body_preparation
+        any_none(),      // valid_hidden_size
+        any_none(),      // valid_intermediate_size
+        any_none(),      // workspace_buffer
+        any_bool(false), // query_workspace_size
     ];
 
     // SAFETY: stream context API contract comes from TVM-FFI.
     let previous_stream = unsafe { runtime.set_stream(params.out.device_id, params.stream)? };
     let mut stream_guard = StreamRestoreGuard::new(runtime, params.out.device_id, previous_stream);
     let mut result = any_none();
-    let call_result = (|| -> Result<(), FlashInferError> {
-        // SAFETY: argument order follows FlashInfer v0.6.12's exported typed function.
-        unsafe {
-            runtime.call_trtllm_gen_fp8_block_scale_moe_sm100(
-                args.as_ptr(),
-                args.len() as i32,
-                &mut result as *mut _,
-            )?;
-        }
-        let mut result_guard = AnyObjectGuard::new(runtime, &result);
-        let result_handle = any_object_handle(&result).ok_or_else(|| {
-            FlashInferError::invalid_argument(
-                "TensorRT-LLM Gen MoE returned a non-tensor TVM result",
-            )
-        })?;
-        // SAFETY: result_handle is an owned TVM tensor returned by the kernel safe call.
-        let managed = unsafe { runtime.tensor_to_dlpack_versioned(result_handle)? };
-        let mut managed_guard = ManagedTensorGuard::new(managed);
-        // SAFETY: managed is non-null and owned by managed_guard.
-        let returned = unsafe { &(*managed).dl_tensor };
-        validate_returned_tensor(returned, params)?;
-        let output_bytes = output_bytes(params)?;
-        // SAFETY: both buffers are validated CUDA allocations of at least output_bytes bytes.
-        unsafe {
-            runtime.copy_device_to_device_async(
-                params.out.ptr.cast_mut(),
-                returned.data.cast_const(),
-                output_bytes,
-                params.stream,
-            )?;
-        }
-        managed_guard.release_now();
-        result_guard.release_now();
-        Ok(())
-    })();
-
-    tactic_guard.release_now();
+    // SAFETY: argument order follows FlashInfer v0.7.8's exported typed function.
+    let call_result =
+        unsafe { runtime.call_trtllm_gen_fp8_block_scale_moe_sm100(&args, &mut result) };
+    // The result is an owned Array<Optional<Tensor>>. Its output slot refers to
+    // caller-owned storage via None when do_finalize is set.
+    drop(AnyObjectGuard::new(runtime, &result));
     let restore_result = stream_guard.restore_now();
     match (call_result, restore_result) {
         (Err(call_error), _) => Err(call_error),
@@ -554,42 +544,6 @@ fn validate_params(params: &TrtllmGenFp8BlockScaleMoeSm100Params) -> Result<(), 
     Ok(())
 }
 
-fn validate_returned_tensor(
-    tensor: &DLTensor,
-    params: &TrtllmGenFp8BlockScaleMoeSm100Params,
-) -> Result<(), FlashInferError> {
-    if tensor.data.is_null()
-        || tensor.device.device_type != KDL_CUDA
-        || tensor.device.device_id != params.out.device_id
-        || tensor.ndim != 2
-        || tensor.dtype != TrtllmGenMoeDType::BF16.as_dl_dtype()
-        || tensor.shape.is_null()
-        || tensor.byte_offset != 0
-    {
-        return Err(FlashInferError::invalid_argument(
-            "TensorRT-LLM Gen MoE returned an invalid BF16 CUDA tensor",
-        ));
-    }
-    // SAFETY: ndim is exactly two and the DLPack tensor owns a two-element shape array.
-    let shape = unsafe { std::slice::from_raw_parts(tensor.shape, 2) };
-    if shape != [params.out.rows, params.out.cols] {
-        return Err(FlashInferError::invalid_argument(format!(
-            "TensorRT-LLM Gen MoE returned shape {shape:?}, expected [{}, {}]",
-            params.out.rows, params.out.cols
-        )));
-    }
-    if !tensor.strides.is_null() {
-        // SAFETY: ndim is exactly two and a non-null strides pointer has two elements.
-        let strides = unsafe { std::slice::from_raw_parts(tensor.strides, 2) };
-        if strides != [params.out.cols, 1] {
-            return Err(FlashInferError::invalid_argument(format!(
-                "TensorRT-LLM Gen MoE returned non-contiguous strides {strides:?}"
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn output_bytes(params: &TrtllmGenFp8BlockScaleMoeSm100Params) -> Result<usize, FlashInferError> {
     usize::try_from(params.out.rows)
         .ok()
@@ -738,7 +692,7 @@ unsafe fn make_i64_array(
 ) -> Result<TVMFFIAny, FlashInferError> {
     // SAFETY: global function lookup returns an owned TVM function handle.
     let constructor = unsafe { runtime.get_global_function(ARRAY_GLOBAL)? };
-    let mut constructor_guard = RawObjectGuard::new(runtime, constructor);
+    let _constructor_guard = RawObjectGuard::new(runtime, constructor);
     let mut args = values.iter().copied().map(any_i64).collect::<Vec<_>>();
     let mut result = any_none();
     // SAFETY: ffi.Array accepts a positional sequence of TVM integer values.
@@ -750,7 +704,6 @@ unsafe fn make_i64_array(
             &mut result as *mut _,
         )?;
     }
-    constructor_guard.release_now();
     Ok(result)
 }
 
@@ -787,87 +740,6 @@ impl<'a> StreamRestoreGuard<'a> {
 impl Drop for StreamRestoreGuard<'_> {
     fn drop(&mut self) {
         let _ = self.restore_now();
-    }
-}
-
-struct AnyObjectGuard<'a> {
-    runtime: &'a FlashInferRuntime,
-    object: Option<TVMFFIObjectHandle>,
-}
-
-impl<'a> AnyObjectGuard<'a> {
-    fn new(runtime: &'a FlashInferRuntime, value: &TVMFFIAny) -> Self {
-        Self {
-            runtime,
-            object: any_object_handle(value),
-        }
-    }
-
-    fn release_now(&mut self) {
-        if let Some(object) = self.object.take() {
-            // SAFETY: object is owned by this guard and is decref'd exactly once.
-            unsafe { self.runtime.object_dec_ref(object) };
-        }
-    }
-}
-
-impl Drop for AnyObjectGuard<'_> {
-    fn drop(&mut self) {
-        self.release_now();
-    }
-}
-
-struct RawObjectGuard<'a> {
-    runtime: &'a FlashInferRuntime,
-    object: Option<TVMFFIObjectHandle>,
-}
-
-impl<'a> RawObjectGuard<'a> {
-    fn new(runtime: &'a FlashInferRuntime, object: TVMFFIObjectHandle) -> Self {
-        Self {
-            runtime,
-            object: Some(object),
-        }
-    }
-
-    fn release_now(&mut self) {
-        if let Some(object) = self.object.take() {
-            // SAFETY: object is owned by this guard and is decref'd exactly once.
-            unsafe { self.runtime.object_dec_ref(object) };
-        }
-    }
-}
-
-impl Drop for RawObjectGuard<'_> {
-    fn drop(&mut self) {
-        self.release_now();
-    }
-}
-
-struct ManagedTensorGuard {
-    tensor: *mut DLManagedTensorVersioned,
-}
-
-impl ManagedTensorGuard {
-    fn new(tensor: *mut DLManagedTensorVersioned) -> Self {
-        Self { tensor }
-    }
-
-    fn release_now(&mut self) {
-        if self.tensor.is_null() {
-            return;
-        }
-        let tensor = std::mem::replace(&mut self.tensor, std::ptr::null_mut());
-        // SAFETY: this guard owns the DLPack managed tensor and invokes its deleter once.
-        if let Some(deleter) = unsafe { (*tensor).deleter } {
-            unsafe { deleter(tensor) };
-        }
-    }
-}
-
-impl Drop for ManagedTensorGuard {
-    fn drop(&mut self) {
-        self.release_now();
     }
 }
 
@@ -1314,7 +1186,7 @@ mod tests {
     }
 
     #[test]
-    fn v064_abi_uses_deepseek_quantization_discriminant() {
+    fn abi_uses_deepseek_quantization_discriminant() {
         assert_eq!(DEEPSEEK_FP8_QUANTIZATION, 1);
     }
 }

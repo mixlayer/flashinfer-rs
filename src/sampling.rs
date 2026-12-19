@@ -88,10 +88,8 @@ pub struct SamplingTensor1DU8Desc {
 
 /// Caller-owned U64 CUDA tensor with shape `[len]`.
 ///
-/// FlashInfer 0.6.12 accepts this device-resident RNG state as either a
-/// one-element array or an `[output_batch]` array. The pinned kernels currently
-/// consume element zero; accepting the batch-sized form preserves upstream ABI
-/// compatibility and CUDA Graph update semantics.
+/// FlashInfer broadcasts a one-element RNG array to every output row. An
+/// `[output_batch]` array supplies RNG state for each output row separately.
 #[derive(Debug, Clone, Copy)]
 pub struct SamplingTensor1DU64Desc {
     pub ptr: *const c_void,
@@ -444,7 +442,7 @@ impl TopPRenormParams {
     }
 }
 
-/// Returns FlashInfer v0.6.12's AIR top-p renormalization workspace size.
+/// Returns the pinned FlashInfer AIR top-p renormalization workspace size.
 pub fn top_p_renorm_workspace_bytes(
     batch_size: usize,
     vocab_size: usize,
@@ -1197,14 +1195,21 @@ fn call_top_k_transform(
         &mut workspace_strides,
         dl_u8(),
     );
-    let args = [
+    let mut args = [
         any_dltensor_ptr(&input),
         any_dltensor_ptr(&output),
         optional_tensor_any(param.as_ref()),
         any_i64(top_k),
+        any_bool(false), // Match upstream floating-point accumulation for unnormalized weights.
         any_dltensor_ptr(&workspace),
     ];
-    call_global_kernel(kernel, input_desc.device_id, stream, &args)
+    let args = if matches!(kernel, SamplingKernel::TopKMaskLogits) {
+        args[4] = args[5];
+        &args[..5]
+    } else {
+        &args
+    };
+    call_global_kernel(kernel, input_desc.device_id, stream, args)
 }
 
 fn call_global_kernel(
@@ -1229,14 +1234,7 @@ fn call_kernel_with_stream(
     let previous_stream = unsafe { runtime.set_stream(device_id, stream)? };
     let mut restore_guard = StreamRestoreGuard::new(runtime, device_id, previous_stream);
     // SAFETY: every descriptor and scalar has been validated and packed in the pinned ABI order.
-    let call_result = unsafe {
-        runtime.call_sampling(
-            kernel,
-            args.as_ptr(),
-            args.len() as i32,
-            &mut result as *mut _,
-        )
-    };
+    let call_result = unsafe { runtime.call_sampling(device_id, kernel, args, &mut result) };
     // Safe-call results are owned. Sampling normally returns None, but guard
     // any future object result immediately so ABI changes cannot leak it.
     let _result_guard = AnyObjectDecRefGuard::new(runtime, &result);

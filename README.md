@@ -6,27 +6,26 @@ Rust-first integration for calling precompiled FlashInfer kernels through TVM-FF
 
 - `gemma_rmsnorm` from `norm.so`
 - `rmsnorm` (2D) and fused QK RMSNorm (3D) from `norm.so`
-- `gdn_prefill` from `gdn_prefill_sm90.so` (SM90A path)
-- MHA single prefill (`single_prefill_with_kv_cache`) via on-demand JIT-cache module loading
 - MHA batched ragged/paged prefill (`batch_prefill_with_kv_cache`) via on-demand JIT-cache module loading
-- MHA single decode (`single_decode_with_kv_cache`) via on-demand JIT-cache module loading
 - MHA batched paged decode (`batch_decode_with_kv_cache`) via on-demand JIT-cache module loading
+- Paged MLA attention with explicit planning and launch
 - CUTLASS fused MoE (`fused_moe_{90,100,103,120}`) via on-demand JIT-cache module loading
 - Paged KV append (`append_paged_kv_cache`) and paged MLA KV append (`append_paged_mla_kv_cache`) from `page.so`
 - FP32 sampling, filtering, renormalization, masking, softmax, and chain speculative sampling kernels from `sampling.so`
 - Deterministic radix top-k for F16, BF16, and F32 rows from `topk.so`
 - TensorRT-LLM BF16 all-reduce, fused residual/RMSNorm, and Lamport initialization from `trtllm_comm.so`
 - Dense SM120-family NVFP4 activation quantization, scale interleave, and CUTLASS GEMM
-  (quantization uses the ten-argument wheel ABI with a non-inverted global multiplier)
+  (quantization uses the standard NVFP4 recipe and a non-inverted global multiplier)
 - Pure Rust TVM-FFI ABI packing and dynamic loading
 - Optional `cudarc` convenience wrappers
 
-This repository is currently optimized for local/internal Linux x86_64 deployment.
+The provider wheels support Linux x86_64 and aarch64.
 
 ## Requirements
 
 - NVIDIA GPU + CUDA runtime compatible with the selected wheel set
 - `libcudart.so.13` available at runtime for the CUDA 13 wheel path
+- `libnvrtc.so.13` available for CUTLASS fused MoE
 - Rust toolchain (edition 2024)
 - Network access for first runtime initialization on a cold cache
 
@@ -55,12 +54,10 @@ Also see FlashInfer installation docs:
 
 ## Pinned Wheels and Cache
 
-This crate now pins wheels at build time via `Cargo.toml` metadata:
+`Cargo.toml` pins the wheels under `package.metadata.flashinfer_rs.pinned_wheels`.
 
-- `[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.x86_64]`
-- `[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.aarch64]`
-- `[package.metadata.flashinfer_rs.pinned_wheels.apache_tvm_ffi.cu130.x86_64]`
-- `[package.metadata.flashinfer_rs.pinned_wheels.apache_tvm_ffi.cu130.aarch64]`
+- `flashinfer_jit_cache.cu130.<cpu>.<sm>` pins the v0.7.8 GPU provider wheels.
+- `apache_tvm_ffi.cu130.<cpu>` pins TVM-FFI 0.1.16.
 
 Build flow:
 
@@ -74,14 +71,30 @@ Runtime flow:
 3. An optional read-only seed cache can provide Docker-baked wheels using the same `wheels/<sha256>-<filename>` layout as the primary cache.
 4. Wheel lookup order is primary, seed, network; every candidate is SHA256-validated before use.
 5. Runtime initialization repeats the same wheel check as a fallback if prefetch was skipped or the primary cache changed.
-6. Required `.so` members are extracted from cached wheel files into:
-   - `~/.cache/flashinfer-rs/<artifact-hash>/`
-7. First inference may still extract/load a shape-specific module from the local wheel, but should not download wheels after a successful prefetch.
+6. `libtvm_ffi.so` loads globally before FlashInfer kernel libraries. Each launch or plan selects the provider matching its CUDA device and loads the required module on demand.
+7. Extracted libraries are cached under `~/.cache/flashinfer-rs/<artifact-hash>/`, with separate directories for GPU providers. First use can extract a module from the local wheel after prefetch.
 
-The FlashInfer JIT-cache matrix is pinned to `0.6.12+cu130` for all accepted CUDA
-versions. Sampling uses the 0.6.12 optional
-device-resident U64 seed/offset tensor ABI, with scalar values retained as
-fallbacks.
+Set `CUDA_COMPUTE_CAP` at build time for a single GPU target, for example
+`CUDA_COMPUTE_CAP=121 cargo build --features cudarc` for GB10. This selects one
+provider and TVM-FFI for both prefetch and runtime. Use the same setting when
+building a separate prefetch binary. Leave it unset for a portable build that
+prefetches all providers for the target CPU architecture. Refresh old seed
+caches with `prefetch_pinned_wheels`.
+
+### Migrating to v0.7.8
+
+The [v0.7.8 release](https://github.com/flashinfer-ai/flashinfer/releases/tag/v0.7.8)
+omits single-request MHA and the SM90 GDN launcher. The single-request
+`mha_single_prefill` and `mha_single_decode` bindings and `gdn_prefill_sm90`
+have been removed, including their cudarc wrappers. For one attention request,
+use a batch of one with explicit planning and launch. GDN callers need a separate
+implementation that preserves their recurrent state layout.
+
+Batched FA2 supports matching FP16 or BF16 inputs and outputs, equal head widths
+of 64, 128 or 256, identical K/V strides, FP32 QK reduction and no built-in
+positional encoding. Its Linux modules require lazy linking. Leave
+`LD_BIND_NOW` unset for these calls. See the [integration notes](docs/flashinfer-rs-integration.md)
+for the planner checks and ABI.
 
 Runtime env vars:
 
@@ -223,33 +236,6 @@ trtllm_allreduce_residual_rmsnorm_bf16_cudarc(
 )?;
 ```
 
-## API Example: SM90 Prefill (`cudarc`)
-
-```rust
-use flashinfer_rs::{DType, gdn_prefill_sm90_cudarc_with_options};
-
-gdn_prefill_sm90_cudarc_with_options(
-    stream.as_ref(),
-    &mut output,
-    &mut output_state,
-    &q,
-    &k,
-    &v,
-    &cu_seqlens,
-    &mut workspace,
-    packed_seq,
-    num_q_heads,
-    num_k_heads,
-    num_v_heads,
-    head_size,
-    DType::F16,
-    None,         // input_state: Option<&IS>
-    None,         // alpha: Option<&A>
-    None,         // beta: Option<&B>
-    0.0,          // scale (0.0 means kernel default behavior)
-)?;
-```
-
 ## API Example: Fused MoE FP8 (`cudarc`)
 
 Per-tensor FP8 mode:
@@ -305,74 +291,6 @@ fused_moe_cudarc_deepseek_fp8_block_scale(
     FusedMoeBackend::Sm90,  // strict DeepSeek mode backend
     FusedMoeCudarcOptions::default(),
 )?;
-```
-
-## API Example: MHA Single Prefill
-
-```rust
-use flashinfer_rs::{
-    DType, MhaMaskMode, MhaQkvLayout, MhaSinglePrefillParams, MhaTensor1DU8Desc, MhaTensor3DDesc,
-    mha_single_prefill,
-};
-use std::ffi::c_void;
-
-let params = MhaSinglePrefillParams::new(
-    MhaTensor3DDesc {
-        ptr: q_ptr as *const c_void,
-        dim0: qo_len,
-        dim1: num_qo_heads,
-        dim2: head_dim_qk,
-        stride0: num_qo_heads * head_dim_qk,
-        stride1: head_dim_qk,
-        stride2: 1,
-        dtype: DType::F16,
-        device_id: 0,
-    },
-    MhaTensor3DDesc {
-        ptr: k_ptr as *const c_void,
-        dim0: kv_len,             // NHD layout
-        dim1: num_kv_heads,
-        dim2: head_dim_qk,
-        stride0: num_kv_heads * head_dim_qk,
-        stride1: head_dim_qk,
-        stride2: 1,
-        dtype: DType::F16,
-        device_id: 0,
-    },
-    MhaTensor3DDesc {
-        ptr: v_ptr as *const c_void,
-        dim0: kv_len,             // NHD layout
-        dim1: num_kv_heads,
-        dim2: head_dim_vo,
-        stride0: num_kv_heads * head_dim_vo,
-        stride1: head_dim_vo,
-        stride2: 1,
-        dtype: DType::F16,
-        device_id: 0,
-    },
-    MhaTensor1DU8Desc {
-        ptr: tmp_ptr as *const c_void, // workspace buffer
-        len: tmp_len,
-        stride: 1,
-        device_id: 0,
-    },
-    MhaTensor3DDesc {
-        ptr: out_ptr as *const c_void,
-        dim0: qo_len,
-        dim1: num_qo_heads,
-        dim2: head_dim_vo,
-        stride0: num_qo_heads * head_dim_vo,
-        stride1: head_dim_vo,
-        stride2: 1,
-        dtype: DType::F16,
-        device_id: 0,
-    },
-    stream_ptr,
-)
-.with_mask_mode(MhaMaskMode::Causal)
-.with_kv_layout(MhaQkvLayout::Nhd);
-
-mha_single_prefill(&params)?;
 ```
 
 ## API Example: MHA Batched Ragged Prefill (`cudarc`)
@@ -482,25 +400,9 @@ mha_batch_prefill_paged_cudarc_run(
 
 ```rust
 use flashinfer_rs::{
-    DType, MhaBatchDecodeCudarcOptions, MhaSingleDecodeCudarcOptions,
-    mha_batch_decode_paged_cudarc_plan, mha_batch_decode_paged_cudarc_run, mha_single_decode_cudarc,
+    DType, MhaBatchDecodeCudarcOptions,
+    mha_batch_decode_paged_cudarc_plan, mha_batch_decode_paged_cudarc_run,
 };
-
-mha_single_decode_cudarc(
-    stream.as_ref(),
-    &q,
-    &k,
-    &v,
-    &mut tmp,
-    &mut out,
-    kv_len,
-    num_qo_heads,
-    num_kv_heads,
-    head_dim,
-    head_dim,
-    DType::F16,
-    MhaSingleDecodeCudarcOptions::default(),
-)?;
 
 let decode_plan = mha_batch_decode_paged_cudarc_plan(
     stream.as_ref(),
@@ -542,11 +444,13 @@ mha_batch_decode_paged_cudarc_run(
 
 ## Architecture Handling
 
-FlashInfer host wrappers dispatch to architecture-specific kernels at runtime.
+The `cu130` provider matrix covers SM80 (including compatible Ampere devices),
+SM89, SM90, SM100, SM103, and SM120. The `aarch64` matrix also includes SM110 and
+SM121 (GB10). Individual kernels have their own GPU constraints.
 
-- This repo currently loads `gdn_prefill_sm90.so` and calls `__tvm_ffi_gdn_prefill`.
-- The current launcher path is SM90A-only for this kernel family.
-- On unsupported GPUs, calls fail with decoded TVM-FFI errors (`FlashInferError::TvmFfiCall`).
+TensorRT-LLM communication is unavailable on SM80, SM89 and SM110 providers.
+NVFP4 uses the `120f` quantization
+module on SM120 and the `121` module on SM121.
 
 ## Testing
 
@@ -558,10 +462,10 @@ FLASHINFER_RS_RUN_GPU_TESTS=1 cargo test --features cudarc --test rmsnorm_gpu
 FLASHINFER_RS_RUN_GPU_TESTS=1 cargo test --features cudarc --test mha_batch_prefill_gpu
 FLASHINFER_RS_RUN_GPU_TESTS=1 cargo test --features cudarc --test mha_batch_prefill_paged_gpu
 FLASHINFER_RS_RUN_GPU_TESTS=1 cargo test --features cudarc --test mha_decode_gpu
+FLASHINFER_RS_RUN_GPU_TESTS=1 cargo test --features cudarc --test mla_batch_paged_gpu
 ```
 
 ## Additional Notes
 
 - Calls are asynchronous with respect to host execution (no implicit stream synchronize).
-- Dynamic loading order is: `libtvm_ffi.so` -> `norm.so` -> `gdn_prefill_sm90.so` -> on-demand MHA prefill/decode modules.
 - Integration details: `docs/flashinfer-rs-integration.md`.

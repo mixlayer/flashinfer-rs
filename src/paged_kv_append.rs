@@ -615,7 +615,13 @@ unsafe fn append_paged_kv_cache_with_runtime(
 
     // SAFETY: argument packing follows TVMFFIAny ABI.
     let call_result = unsafe {
-        runtime.call_append_paged_kv_cache(args.as_ptr(), args.len() as i32, &mut result as *mut _)
+        runtime.call_kernel(
+            params.append_key.device_id,
+            "page",
+            "__tvm_ffi_append_paged_kv_cache",
+            &args,
+            &mut result,
+        )
     };
     let restore_result = restore_guard.restore_now();
 
@@ -805,10 +811,12 @@ unsafe fn append_paged_mla_kv_cache_with_runtime(
 
     // SAFETY: argument packing follows TVMFFIAny ABI.
     let call_result = unsafe {
-        runtime.call_append_paged_mla_kv_cache(
-            args.as_ptr(),
-            args.len() as i32,
-            &mut result as *mut _,
+        runtime.call_kernel(
+            params.append_ckv.device_id,
+            "page",
+            "__tvm_ffi_append_paged_mla_kv_cache",
+            &args,
+            &mut result,
         )
     };
     let restore_result = restore_guard.restore_now();

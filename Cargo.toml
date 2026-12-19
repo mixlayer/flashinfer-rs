@@ -4,26 +4,87 @@ version = "0.1.0"
 edition = "2024"
 build = "build.rs"
 
-# CUDA 13.0 through 13.4 share this pinned cu130 wheel family.
-[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.x86_64]
-filename = "flashinfer_jit_cache-0.6.12+cu130-cp39-abi3-manylinux_2_28_x86_64.whl"
-url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.6.12/flashinfer_jit_cache-0.6.12%2Bcu130-cp39-abi3-manylinux_2_28_x86_64.whl"
-sha256 = "c7800a4d43bf53f0e11df627f249c13fc1e28b4a39e6ca2f237a01969ba16292"
+# CUDA 13.0 through 13.4 share the pinned cu130 wheel family.
+# FlashInfer v0.7.8 ships compiled kernels in GPU-specific provider wheels.
+[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.x86_64.sm100a]
+filename = "flashinfer_jit_cache_sm100a-0.7.8+cu130-cp39-abi3-manylinux_2_28_x86_64.whl"
+url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.8/flashinfer_jit_cache_sm100a-0.7.8%2Bcu130-cp39-abi3-manylinux_2_28_x86_64.whl"
+sha256 = "90b33840af40900b02839691234eeca54de59ff89dd95a442700180cf14ce760"
 
-[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.aarch64]
-filename = "flashinfer_jit_cache-0.6.12+cu130-cp39-abi3-manylinux_2_28_aarch64.whl"
-url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.6.12/flashinfer_jit_cache-0.6.12%2Bcu130-cp39-abi3-manylinux_2_28_aarch64.whl"
-sha256 = "097ee785b4886719761cda20d8363957d4b158e937c6dcde3ba84ea774065048"
+[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.x86_64.sm103a]
+filename = "flashinfer_jit_cache_sm103a-0.7.8+cu130-cp39-abi3-manylinux_2_28_x86_64.whl"
+url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.8/flashinfer_jit_cache_sm103a-0.7.8%2Bcu130-cp39-abi3-manylinux_2_28_x86_64.whl"
+sha256 = "aaa7b3e39eab7fc3ac25f8202ba046bdc0ef0c54929c82c2aca9d468e74b5358"
+
+[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.x86_64.sm120f]
+filename = "flashinfer_jit_cache_sm120f-0.7.8+cu130-cp39-abi3-manylinux_2_28_x86_64.whl"
+url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.8/flashinfer_jit_cache_sm120f-0.7.8%2Bcu130-cp39-abi3-manylinux_2_28_x86_64.whl"
+sha256 = "38fee53bd0503c332579b7447fd5a5e0a8cc2b044dec2dd0a0099f3438d15182"
+
+[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.x86_64.sm80]
+filename = "flashinfer_jit_cache_sm80-0.7.8+cu130-cp39-abi3-manylinux_2_28_x86_64.whl"
+url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.8/flashinfer_jit_cache_sm80-0.7.8%2Bcu130-cp39-abi3-manylinux_2_28_x86_64.whl"
+sha256 = "2830dd1f7aa0bc7ab645f05381b4aa95b8068a2d8e340cbd8161d363844b7ee7"
+
+[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.x86_64.sm89]
+filename = "flashinfer_jit_cache_sm89-0.7.8+cu130-cp39-abi3-manylinux_2_28_x86_64.whl"
+url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.8/flashinfer_jit_cache_sm89-0.7.8%2Bcu130-cp39-abi3-manylinux_2_28_x86_64.whl"
+sha256 = "3c023283b6670ec82fcc814bf1794f9b90eeb95189e5bcc26034deb0ecefc7c6"
+
+[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.x86_64.sm90a]
+filename = "flashinfer_jit_cache_sm90a-0.7.8+cu130-cp39-abi3-manylinux_2_28_x86_64.whl"
+url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.8/flashinfer_jit_cache_sm90a-0.7.8%2Bcu130-cp39-abi3-manylinux_2_28_x86_64.whl"
+sha256 = "758b1eead6dc73e3a8ea27370af34c4d35be386fc65503facedd38008c81f432"
+
+[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.aarch64.sm100a]
+filename = "flashinfer_jit_cache_sm100a-0.7.8+cu130-cp39-abi3-manylinux_2_28_aarch64.whl"
+url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.8/flashinfer_jit_cache_sm100a-0.7.8%2Bcu130-cp39-abi3-manylinux_2_28_aarch64.whl"
+sha256 = "50df285d426fb6ef79975a058896862c924fe79a3edd732f57efdf62b9a610b3"
+
+[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.aarch64.sm103a]
+filename = "flashinfer_jit_cache_sm103a-0.7.8+cu130-cp39-abi3-manylinux_2_28_aarch64.whl"
+url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.8/flashinfer_jit_cache_sm103a-0.7.8%2Bcu130-cp39-abi3-manylinux_2_28_aarch64.whl"
+sha256 = "809406be208ae700b754d407224c596c81dd3ab139c04391673d101ae7fa1569"
+
+[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.aarch64.sm110a]
+filename = "flashinfer_jit_cache_sm110a-0.7.8+cu130-cp39-abi3-manylinux_2_28_aarch64.whl"
+url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.8/flashinfer_jit_cache_sm110a-0.7.8%2Bcu130-cp39-abi3-manylinux_2_28_aarch64.whl"
+sha256 = "9cd2c70e79b701fc289d81149c94208301c70620bee28e93ceb11d4e6789b602"
+
+[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.aarch64.sm120f]
+filename = "flashinfer_jit_cache_sm120f-0.7.8+cu130-cp39-abi3-manylinux_2_28_aarch64.whl"
+url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.8/flashinfer_jit_cache_sm120f-0.7.8%2Bcu130-cp39-abi3-manylinux_2_28_aarch64.whl"
+sha256 = "868c48bae70aeb0482b05ab62f08ba18fba24804a48f1fdedaf9d914c6cbefbd"
+
+[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.aarch64.sm121a]
+filename = "flashinfer_jit_cache_sm121a-0.7.8+cu130-cp39-abi3-manylinux_2_28_aarch64.whl"
+url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.8/flashinfer_jit_cache_sm121a-0.7.8%2Bcu130-cp39-abi3-manylinux_2_28_aarch64.whl"
+sha256 = "92b2bfd5aa6f78a0653ca46e72c2f87730e7dc38507adb974042760239048b4d"
+
+[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.aarch64.sm80]
+filename = "flashinfer_jit_cache_sm80-0.7.8+cu130-cp39-abi3-manylinux_2_28_aarch64.whl"
+url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.8/flashinfer_jit_cache_sm80-0.7.8%2Bcu130-cp39-abi3-manylinux_2_28_aarch64.whl"
+sha256 = "6fd9a7d59e228817ffdfe62ae0e90ca01934c03a93e3a0eeba5995c3e22f0d63"
+
+[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.aarch64.sm89]
+filename = "flashinfer_jit_cache_sm89-0.7.8+cu130-cp39-abi3-manylinux_2_28_aarch64.whl"
+url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.8/flashinfer_jit_cache_sm89-0.7.8%2Bcu130-cp39-abi3-manylinux_2_28_aarch64.whl"
+sha256 = "c1abd6ed617e5677193a030b9ea4953ff7bcd6c91a41cefaf242536439098b67"
+
+[package.metadata.flashinfer_rs.pinned_wheels.flashinfer_jit_cache.cu130.aarch64.sm90a]
+filename = "flashinfer_jit_cache_sm90a-0.7.8+cu130-cp39-abi3-manylinux_2_28_aarch64.whl"
+url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.8/flashinfer_jit_cache_sm90a-0.7.8%2Bcu130-cp39-abi3-manylinux_2_28_aarch64.whl"
+sha256 = "d864e02f77d5c5ee3cebad9cf0ce061175874075ec0bf2d665a44e8b58fdb0c6"
 
 [package.metadata.flashinfer_rs.pinned_wheels.apache_tvm_ffi.cu130.x86_64]
-filename = "apache_tvm_ffi-0.1.7-cp310-cp310-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl"
-url = "https://files.pythonhosted.org/packages/a2/98/737ffc4576af7d4da97f3c73bf347f69d269497cfe9ac089517af5900919/apache_tvm_ffi-0.1.7-cp310-cp310-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl"
-sha256 = "5f7deaa48cfd720949dd1638dfbd4cc7d5285008c7f3f342887e2bf33cf1f5be"
+filename = "apache_tvm_ffi-0.1.16-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
+url = "https://files.pythonhosted.org/packages/1f/08/94239eb0cae2fab2008e4c8eb863a146a5dbe7d9eee9886b694f329c4aa7/apache_tvm_ffi-0.1.16-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
+sha256 = "3bee71ae4ec466a4157b56f663b929213dc4c4cd1a6cb70b87124004924c6804"
 
 [package.metadata.flashinfer_rs.pinned_wheels.apache_tvm_ffi.cu130.aarch64]
-filename = "apache_tvm_ffi-0.1.7-cp310-cp310-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl"
-url = "https://files.pythonhosted.org/packages/0a/e3/449fcdbe7ebd8df4b830399171fb325e7f77b2babe958c6fa6c537281e26/apache_tvm_ffi-0.1.7-cp310-cp310-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl"
-sha256 = "d5e9e668620ba3b78b1c1f393dee67a63850882b0713dba31972c5f854f02860"
+filename = "apache_tvm_ffi-0.1.16-cp310-cp310-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl"
+url = "https://files.pythonhosted.org/packages/f2/8d/c3a76c85c0155968e7da58700bdd46b53ff24729a07bee120352fbfbaa70/apache_tvm_ffi-0.1.16-cp310-cp310-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl"
+sha256 = "871fe078af5ea2978e37ebcdc06d6ef0b3dce204719be6e2922220eaa3de6796"
 
 [features]
 default = []

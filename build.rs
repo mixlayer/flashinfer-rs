@@ -5,21 +5,26 @@
 //!    (`cu130`) and architecture (`x86_64`/`aarch64`).
 //! 2. Detect build-host CUDA toolkit version (accepts CUDA 13.0 through 13.4) and
 //!    detect Cargo target architecture.
-//! 3. Select FlashInfer and Apache TVM-FFI entries from the shared cu130 family.
+//! 3. Select FlashInfer providers and Apache TVM-FFI entries
+//!    from the shared cu130 family.
 //! 4. Generate `OUT_DIR/embedded_wheels.rs` with pinned filename/url/sha256
 //!    constants consumed by runtime initialization.
 //!
 //! Build-time does not download wheel bytes. Runtime performs synchronous
 //! download into cache on first use.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
+use std::fmt::Write;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Deserialize;
+
+#[path = "src/provider.rs"]
+mod provider;
 
 const MANIFEST_FILE: &str = "Cargo.toml";
 const EMBEDDED_WHEELS_RS: &str = "embedded_wheels.rs";
@@ -32,6 +37,8 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed={MANIFEST_FILE}");
+    println!("cargo:rerun-if-changed=src/provider.rs");
+    println!("cargo:rerun-if-env-changed=CUDA_COMPUTE_CAP");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_ROOT");
@@ -42,11 +49,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let pinned = parse_pinned_wheels(&manifest_path)?;
     let target_arch = current_target_arch()?;
     let cuda_tag = detect_build_host_cuda_tag()?;
-    let flashinfer_wheel = select_wheel_metadata(
+    let flashinfer_providers = select_wheel_metadata(
         "flashinfer_jit_cache",
         &pinned.flashinfer_jit_cache,
         cuda_tag,
         &target_arch,
+    )?;
+    let flashinfer_providers = select_providers(
+        flashinfer_providers,
+        env::var("CUDA_COMPUTE_CAP").ok().as_deref(),
     )?;
     let tvmffi_wheel = select_wheel_metadata(
         "apache_tvm_ffi",
@@ -57,7 +68,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let module_path = out_dir.join(EMBEDDED_WHEELS_RS);
-    write_embedded_wheels_module(&module_path, flashinfer_wheel, tvmffi_wheel)?;
+    write_embedded_wheels_module(&module_path, &flashinfer_providers, tvmffi_wheel)?;
 
     Ok(())
 }
@@ -84,19 +95,19 @@ struct FlashInferRsMetadata {
 
 #[derive(Debug, Deserialize)]
 struct PinnedWheelsMetadata {
-    flashinfer_jit_cache: CudaWheelMetadata,
-    apache_tvm_ffi: CudaWheelMetadata,
+    flashinfer_jit_cache: CudaWheelMetadata<BTreeMap<String, WheelMetadata>>,
+    apache_tvm_ffi: CudaWheelMetadata<WheelMetadata>,
 }
 
 #[derive(Debug, Deserialize)]
-struct CudaWheelMetadata {
-    cu130: ArchWheelMetadata,
+struct CudaWheelMetadata<T> {
+    cu130: ArchWheelMetadata<T>,
 }
 
 #[derive(Debug, Deserialize)]
-struct ArchWheelMetadata {
-    x86_64: WheelMetadata,
-    aarch64: WheelMetadata,
+struct ArchWheelMetadata<T> {
+    x86_64: T,
+    aarch64: T,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -131,7 +142,21 @@ fn parse_pinned_wheels(
         .and_then(|m| m.pinned_wheels)
         .ok_or("missing [package.metadata.flashinfer_rs.pinned_wheels] configuration")?;
 
-    validate_cuda_wheel_metadata("flashinfer_jit_cache", &pinned.flashinfer_jit_cache)?;
+    let providers = &pinned.flashinfer_jit_cache.cu130;
+    for (arch, wheels) in [
+        ("x86_64", &providers.x86_64),
+        ("aarch64", &providers.aarch64),
+    ] {
+        if wheels.is_empty() {
+            return Err(format!("no FlashInfer cu130 provider wheels for {arch}").into());
+        }
+        for (provider, wheel) in wheels {
+            validate_wheel_metadata(
+                &format!("flashinfer_jit_cache.cu130.{arch}.{provider}"),
+                wheel,
+            )?;
+        }
+    }
     validate_cuda_wheel_metadata("apache_tvm_ffi", &pinned.apache_tvm_ffi)?;
 
     Ok(pinned)
@@ -139,18 +164,10 @@ fn parse_pinned_wheels(
 
 fn validate_cuda_wheel_metadata(
     name: &'static str,
-    wheels: &CudaWheelMetadata,
+    wheels: &CudaWheelMetadata<WheelMetadata>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    validate_arch_wheel_metadata(&format!("{name}.cu130"), &wheels.cu130)?;
-    Ok(())
-}
-
-fn validate_arch_wheel_metadata(
-    name: &str,
-    wheels: &ArchWheelMetadata,
-) -> Result<(), Box<dyn std::error::Error>> {
-    validate_wheel_metadata(&format!("{name}.x86_64"), &wheels.x86_64)?;
-    validate_wheel_metadata(&format!("{name}.aarch64"), &wheels.aarch64)?;
+    validate_wheel_metadata(&format!("{name}.cu130.x86_64"), &wheels.cu130.x86_64)?;
+    validate_wheel_metadata(&format!("{name}.cu130.aarch64"), &wheels.cu130.aarch64)?;
     Ok(())
 }
 
@@ -185,12 +202,12 @@ fn current_target_arch() -> Result<String, Box<dyn std::error::Error>> {
     Ok(arch)
 }
 
-fn select_wheel_metadata<'a>(
+fn select_wheel_metadata<'a, T>(
     wheel_name: &'static str,
-    wheels: &'a CudaWheelMetadata,
+    wheels: &'a CudaWheelMetadata<T>,
     cuda_tag: CudaTag,
     target_arch: &str,
-) -> Result<&'a WheelMetadata, Box<dyn std::error::Error>> {
+) -> Result<&'a T, Box<dyn std::error::Error>> {
     let by_arch = match cuda_tag {
         CudaTag::Cu130 => &wheels.cu130,
     };
@@ -204,6 +221,31 @@ fn select_wheel_metadata<'a>(
         )
         .into()),
     }
+}
+
+// A portable build supports every provider for its CPU architecture. A targeted
+// image uses the same restricted metadata for prefetch and runtime initialization.
+fn select_providers(
+    providers: &BTreeMap<String, WheelMetadata>,
+    capability: Option<&str>,
+) -> Result<BTreeMap<String, WheelMetadata>, Box<dyn std::error::Error>> {
+    let Some(value) = capability.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(providers.clone());
+    };
+    let sm = value.parse::<u32>().map_err(|_| {
+        format!(
+            "CUDA_COMPUTE_CAP must be a numeric compute capability such as 90 or 121, got {value:?}"
+        )
+    })?;
+    let (tag, wheel) =
+        provider::provider_for_compute_capability((sm / 10) as i32, (sm % 10) as i32)
+            .and_then(|tag| providers.get_key_value(tag))
+            .ok_or_else(|| {
+                format!(
+                    "no FlashInfer provider for CUDA_COMPUTE_CAP={value} on this CPU architecture"
+                )
+            })?;
+    Ok(BTreeMap::from([(tag.clone(), wheel.clone())]))
 }
 
 fn detect_build_host_cuda_tag() -> Result<CudaTag, Box<dyn std::error::Error>> {
@@ -353,32 +395,35 @@ fn cuda_tag_from_version(version: &str) -> Option<CudaTag> {
 
 fn write_embedded_wheels_module(
     output_path: &Path,
-    flashinfer: &WheelMetadata,
+    providers: &BTreeMap<String, WheelMetadata>,
     tvmffi: &WheelMetadata,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let source = format!(
-        "// @generated by build.rs.\n\
-pub(crate) const PINNED_FLASHINFER_JIT_CACHE_WHEEL_FILENAME: &str = {flashinfer_filename};\n\
-pub(crate) const PINNED_FLASHINFER_JIT_CACHE_WHEEL_URL: &str = {flashinfer_url};\n\
-pub(crate) const PINNED_FLASHINFER_JIT_CACHE_WHEEL_SHA256: &str = {flashinfer_sha};\n\
-\n\
-pub(crate) const PINNED_APACHE_TVM_FFI_WHEEL_FILENAME: &str = {tvmffi_filename};\n\
-pub(crate) const PINNED_APACHE_TVM_FFI_WHEEL_URL: &str = {tvmffi_url};\n\
-pub(crate) const PINNED_APACHE_TVM_FFI_WHEEL_SHA256: &str = {tvmffi_sha};\n",
-        flashinfer_filename = rust_str_literal(&flashinfer.filename),
-        flashinfer_url = rust_str_literal(&flashinfer.url),
-        flashinfer_sha = rust_str_literal(&flashinfer.sha256),
-        tvmffi_filename = rust_str_literal(&tvmffi.filename),
-        tvmffi_url = rust_str_literal(&tvmffi.url),
-        tvmffi_sha = rust_str_literal(&tvmffi.sha256),
+    let mut source = String::from(
+        "// @generated by build.rs.\nconst PINNED_FLASHINFER_PROVIDERS: &[(&str, PinnedWheelMetadata<'static>)] = &[\n",
     );
+    for (provider, wheel) in providers {
+        writeln!(
+            source,
+            "    ({provider:?}, {}),",
+            wheel_literal("flashinfer_jit_cache", wheel)
+        )?;
+    }
+    source.push_str("];\n");
+    writeln!(
+        source,
+        "const PINNED_APACHE_TVM_FFI: PinnedWheelMetadata<'static> = {};",
+        wheel_literal("apache_tvm_ffi", tvmffi)
+    )?;
 
     fs::write(output_path, source)?;
     Ok(())
 }
 
-fn rust_str_literal(value: &str) -> String {
-    format!("{value:?}")
+fn wheel_literal(name: &str, wheel: &WheelMetadata) -> String {
+    format!(
+        "PinnedWheelMetadata {{ logical_name: {name:?}, filename: {:?}, url: {:?}, sha256_hex: {:?} }}",
+        wheel.filename, wheel.url, wheel.sha256,
+    )
 }
 
 #[cfg(test)]
@@ -394,23 +439,64 @@ mod tests {
             let tag = cuda_tag_from_version(version).expect("accepted CUDA version");
             assert_eq!(tag.metadata_key(), "cu130", "CUDA {version}");
             for arch in ["x86_64", "aarch64"] {
-                let wheel = select_wheel_metadata(
+                let providers = select_wheel_metadata(
                     "flashinfer_jit_cache",
                     &pinned.flashinfer_jit_cache,
                     tag,
                     arch,
                 )
                 .expect("select FlashInfer wheel");
+                let expected: &[&str] = if arch == "aarch64" {
+                    &[
+                        "sm100a", "sm103a", "sm110a", "sm120f", "sm121a", "sm80", "sm89", "sm90a",
+                    ]
+                } else {
+                    &["sm100a", "sm103a", "sm120f", "sm80", "sm89", "sm90a"]
+                };
                 assert_eq!(
-                    wheel.filename,
-                    format!(
-                        "flashinfer_jit_cache-0.6.12+cu130-cp39-abi3-manylinux_2_28_{arch}.whl"
-                    ),
+                    providers.keys().map(String::as_str).collect::<Vec<_>>(),
+                    expected
                 );
-                select_wheel_metadata("apache_tvm_ffi", &pinned.apache_tvm_ffi, tag, arch)
-                    .expect("select TVM-FFI wheel");
+                for (provider, wheel) in providers {
+                    assert_eq!(
+                        wheel.filename,
+                        format!(
+                            "flashinfer_jit_cache_{provider}-0.7.8+cu130-cp39-abi3-manylinux_2_28_{arch}.whl"
+                        )
+                    );
+                }
+                let tvmffi =
+                    select_wheel_metadata("apache_tvm_ffi", &pinned.apache_tvm_ffi, tag, arch)
+                        .expect("select TVM-FFI wheel");
+                assert!(tvmffi.filename.starts_with("apache_tvm_ffi-0.1.16-"));
             }
         }
+    }
+
+    #[test]
+    fn targeted_builds_pin_only_the_matching_provider() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join(MANIFEST_FILE);
+        let providers = parse_pinned_wheels(&manifest)
+            .unwrap()
+            .flashinfer_jit_cache
+            .cu130;
+        let arm = &providers.aarch64;
+        for (cap, tag) in [
+            ("86", "sm80"),
+            ("90", "sm90a"),
+            ("100", "sm100a"),
+            ("103", "sm103a"),
+            ("120", "sm120f"),
+            ("121", "sm121a"),
+        ] {
+            let selected = select_providers(arm, Some(cap)).unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[tag].sha256, arm[tag].sha256);
+        }
+        assert_eq!(select_providers(arm, None).unwrap().len(), arm.len());
+        assert!(select_providers(&providers.x86_64, Some("121")).is_err());
+        assert!(select_providers(arm, Some("107")).is_err());
+        assert!(select_providers(arm, Some("abc")).is_err());
     }
 
     #[test]

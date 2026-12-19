@@ -1,17 +1,17 @@
 # flashinfer-rs Integration Notes
 
 ## What a wheel is here
-A Python wheel (`*.whl`) is a zip archive that carries prebuilt artifacts. For this integration we treat wheels as an artifact container and extract only the shared libraries we need:
+A Python wheel (`*.whl`) is a ZIP archive that carries prebuilt artifacts. In
+v0.7.8 the JIT cache lives under `flashinfer_jit_cache/providers/<sm>/jit_cache/`
+inside each provider wheel.
+Examples of the shared libraries this crate extracts include the following.
 
 - `flashinfer_jit_cache/.../jit_cache/norm/norm.so`
-- `flashinfer_jit_cache/.../jit_cache/gdn_prefill_sm90/gdn_prefill_sm90.so`
 - `flashinfer_jit_cache/.../jit_cache/page/page.so`
 - `flashinfer_jit_cache/.../jit_cache/sampling/sampling.so`
 - `flashinfer_jit_cache/.../jit_cache/topk/topk.so`
 - `flashinfer_jit_cache/.../jit_cache/trtllm_comm/trtllm_comm.so`
-- `flashinfer_jit_cache/.../jit_cache/single_prefill_with_kv_cache_.../single_prefill_with_kv_cache_....so`
 - `flashinfer_jit_cache/.../jit_cache/batch_prefill_with_kv_cache_.../batch_prefill_with_kv_cache_....so`
-- `flashinfer_jit_cache/.../jit_cache/single_decode_with_kv_cache_.../single_decode_with_kv_cache_....so`
 - `flashinfer_jit_cache/.../jit_cache/batch_decode_with_kv_cache_.../batch_decode_with_kv_cache_....so`
 - `flashinfer_jit_cache/.../jit_cache/fused_moe_trtllm_sm100/fused_moe_trtllm_sm100.so`
 - `tvm_ffi/lib/libtvm_ffi.so`
@@ -26,7 +26,7 @@ Build/runtime model in this crate:
 4. Wheel lookup order is primary, seed, network. The writable primary cache is `~/.cache/flashinfer-rs/wheels/` or `FLASHINFER_RS_CACHE_DIR/wheels/`; the optional read-only seed cache is `FLASHINFER_RS_SEED_CACHE_DIR/wheels/`.
 5. Runtime verifies every cached or seed wheel SHA256 before use, rewrites only bad primary-cache wheels, and treats bad seed wheels as unavailable.
 6. Runtime initialization performs the same check as a fallback if prefetch was skipped or a cache changed.
-7. Runtime extracts required `.so` members from cached wheel files. First inference may still extract/load a shape-specific module from the local wheel, but should not download wheels after successful prefetch.
+7. Runtime loads TVM-FFI first. Each kernel call extracts and loads its module from the cached provider wheel on first use.
 
 ## Artifact Download URLs
 `libtvm_ffi.so` source:
@@ -58,14 +58,11 @@ The Rust integration calls the exported TVM-FFI host wrapper:
 
 - `__tvm_ffi_gemma_rmsnorm`
 - `__tvm_ffi_rmsnorm` (dispatches plain 2D RMSNorm vs fused QK 3D RMSNorm by input rank)
-- `__tvm_ffi_gdn_prefill`
 - `__tvm_ffi_append_paged_kv_cache` (from fixed `page.so`)
 - `__tvm_ffi_append_paged_mla_kv_cache` (from fixed `page.so`)
 - `__tvm_ffi_softmax`, sampling/filtering functions, renormalization/masking functions, and `__tvm_ffi_chain_speculative_sampling` (from fixed `sampling.so`)
 - `__tvm_ffi_radix_topk` (from fixed `topk.so`)
-- `__tvm_ffi_run` (for `single_prefill_with_kv_cache` JIT-cache modules)
 - `__tvm_ffi_plan`, `__tvm_ffi_ragged_run`, and `__tvm_ffi_paged_run` (for `batch_prefill_with_kv_cache` JIT-cache modules)
-- `__tvm_ffi_run` (for `single_decode_with_kv_cache` JIT-cache modules)
 - `__tvm_ffi_plan` and `__tvm_ffi_run` (for `batch_decode_with_kv_cache` JIT-cache modules)
 - `__tvm_ffi_init` (for `fused_moe_{90,100,103,120}` JIT-cache modules; `run_moe` resolved from returned module)
 - `__tvm_ffi_trtllm_fp8_block_scale_moe` (for the SM100 TensorRT-LLM Gen MoE module)
@@ -75,39 +72,35 @@ The Rust integration calls the exported TVM-FFI host wrapper:
 This wrapper handles argument decoding, validation, stream lookup, and dispatch to the correct kernel implementation.
 
 ## Dependency/artifact matrix
-Pinned v1 artifacts:
+The pinned artifacts come from the v0.7.8 release and PyPI.
 
-- `flashinfer_jit_cache 0.6.12+cu130` pins under the shared `cu130` metadata key (`x86_64` and `aarch64`)
-- `apache_tvm_ffi 0.1.7` pins under the same `cu130` metadata key (`x86_64` and `aarch64`)
+- FlashInfer `0.7.8+cu130` provider wheels under `flashinfer_jit_cache.cu130.<cpu>.<sm>`
+- Apache TVM-FFI `0.1.16` under `apache_tvm_ffi.cu130.<cpu>`. A process-global TVM-FFI runtime must be in `0.1.x` and at least `0.1.11`.
 - Optional `cudarc >=0.19.10, <0.20.0`, with bindings through CUDA 13.4
 
-Runtime loading order:
+The build reads `CUDA_COMPUTE_CAP` to select one provider when targeting a
+specific GPU. A build without that setting includes metadata for every provider
+on its CPU architecture. Prefetch and runtime both verify this same set.
 
-1. Load `libtvm_ffi.so` with `RTLD_NOW | RTLD_GLOBAL`
-2. Load `norm.so` with `RTLD_NOW | RTLD_LOCAL`
-3. Load `gdn_prefill_sm90.so` with `RTLD_NOW | RTLD_LOCAL`
-4. Load `page.so` with `RTLD_NOW | RTLD_LOCAL`
-5. Load `sampling.so` with `RTLD_NOW | RTLD_LOCAL`
-6. Load `topk.so` with `RTLD_NOW | RTLD_LOCAL`
-7. Load `trtllm_comm.so` with `RTLD_NOW | RTLD_LOCAL`
-8. Load `single_prefill_with_kv_cache_*` modules on demand with `RTLD_NOW | RTLD_LOCAL`
-9. Load `batch_prefill_with_kv_cache_*` modules on demand with `RTLD_NOW | RTLD_LOCAL`
-10. Load `single_decode_with_kv_cache_*` modules on demand with `RTLD_NOW | RTLD_LOCAL`
-11. Load `batch_decode_with_kv_cache_*` modules on demand with `RTLD_NOW | RTLD_LOCAL`
-12. Load `fused_moe_trtllm_sm100` on demand and install its synchronous cubin callback
+The runtime loads `libtvm_ffi.so` with `RTLD_NOW | RTLD_GLOBAL` first.
+Kernel modules use `RTLD_NOW | RTLD_LOCAL` except for the FA2 modules described
+below. The runtime caches modules and symbols per
+provider for the lifetime of the process. The `fused_moe_trtllm_sm100` module
+installs its synchronous cubin callback when loaded.
 
 ## Dense NVFP4 on SM120/SM121
 
-Quantization and scale interleaving use the wheel's
-`fp4_quantization_120f/fp4_quantization_120f.so`, matching upstream selection
-for SM120/SM121 on CUDA >=12.9. The `120` variant contains SM120a-only code
-that cannot run on SM121. Extract it as `fp4_quantization_sm120f.so` so existing
-cached `fp4_quantization_sm120.so` libraries are not reused after upgrading.
+Quantization and scale interleaving use `fp4_quantization_120f.so` on SM120 and
+`fp4_quantization_121.so` on SM121. The 11-argument quantization ABI receives
+`kNVFP44Over6Standard` for the recipe. A `FLASHINFER_RS_FP4_QUANTIZATION_SO`
+override must expose the v0.7.8 ABI.
 
 ## TensorRT-LLM BF16 All-Reduce Fusion
 
-The all-reduce API binds the fixed 21-argument
-`__tvm_ffi_trtllm_allreduce_fusion` ABI. Separate Rust parameter types expose
+The all-reduce API binds the 23-argument
+`__tvm_ffi_trtllm_allreduce_fusion` ABI. Providers SM80, SM89 and SM110
+omit `trtllm_comm.so` and return an unsupported-provider error.
+Separate Rust parameter types expose
 plain in-place all-reduce (`kAllReduce`) and fused all-reduce, residual
 addition, and RMSNorm (`kARResidualRMSNorm`). The fused operation accepts
 distinct contiguous BF16 `[tokens, hidden]` input/residual/output tensors and a
@@ -123,10 +116,10 @@ than the CUTLASS `fused_moe_100` backend. It accepts FP8 E4M3 activations and Ma
 weights, F32 DeepSeek block scales, F32 router logits with optional correction bias, and writes
 BF16 output. Routing is performed inside the launcher using the DeepSeekV3 grouped-routing mode.
 
-The pinned 0.6.12 host ABI has 25 arguments, including the final `Fp8QuantizationType` value. Its
-launcher currently allocates and returns a BF16 tensor even though an output tensor is supplied;
-the Rust binding therefore enqueues a device-to-device copy from that returned tensor to the
-caller-owned output on the same CUDA stream.
+The v0.7.8 host ABI accepts 44 arguments, including routing mode, activation,
+and workspace options. Rust selects logits-based DeepSeek routing and Swiglu
+with finalization enabled. The launcher writes BF16 output directly into the
+caller-owned buffer, and Rust releases the returned TVM-FFI array.
 
 This module loads TensorRT-LLM Gen cubins on demand through `FlashInferSetCubinCallback`. Cubins
 are downloaded synchronously, checksum-verified, and cached under
@@ -136,17 +129,20 @@ absolute paths and traversal components before accessing the cache.
 
 ## Sampling RNG ABI
 
-FlashInfer 0.6.12 sampling entry points accept optional device-resident U64
+Top-k renormalization uses the upstream floating-point accumulation default.
+This accepts large unnormalized weights without overflowing the deterministic
+fixed-point accumulator. Reduction order can affect low bits.
+
+The v0.7.8 sampling entry points accept optional device-resident U64
 seed and offset tensors in addition to scalar fallbacks. The Rust core API
 represents these as caller-owned `SamplingTensor1DU64Desc` values, and the
 `cudarc` wrapper accepts borrowed `CudaSlice<u64>` values. Both tensors must be
 present together, contiguous, on the input device, the same length, and have
 length one or `output_batch`.
 
-The pinned 0.6.12 CUDA implementation currently reads element zero from each
-tensor. The batch-length form is accepted for parity with upstream validation;
-its main benefit is mutable device-side RNG state for CUDA Graph replay, not a
-different seed/offset per output row.
+The v0.7.8 CUDA implementation broadcasts a one-element seed/offset pair or
+reads each output row's pair from batch-length arrays. Both forms allow the
+caller to update RNG state on the device for CUDA Graph replay.
 
 `chain_speculative_sampling` consumes contiguous FP32 draft probabilities
 `[batch, K, vocab]`, I32 draft IDs `[batch, K]`, and FP32 target probabilities
@@ -160,7 +156,6 @@ Required CUDA runtime dependency from `norm.so`:
 
 - `libcudart.so.13`
 
-`gdn_prefill_sm90` dispatch is `sm_90a`-only in the shipped kernel launcher. On non-SM90 GPUs the call will fail with a decoded TVM-FFI error.
 
 ## Why `StreamRestoreGuard` Is Needed
 The TVM-FFI CUDA stream context is mutable runtime state. For each kernel call, Rust sets the active stream with:
@@ -179,7 +174,7 @@ Implementation behavior:
 
 1. Set stream and capture `old_stream`.
 2. Create `StreamRestoreGuard`.
-3. Launch wrapper (`__tvm_ffi_gemma_rmsnorm` / `__tvm_ffi_gdn_prefill` / sampling symbols / `__tvm_ffi_append_paged_kv_cache` / `__tvm_ffi_run`).
+3. Launch wrapper (`__tvm_ffi_gemma_rmsnorm` / sampling symbols / `__tvm_ffi_append_paged_kv_cache` / `__tvm_ffi_run`).
 4. Call `restore_now()` to surface stream-restore errors explicitly.
 5. If control exits early, `Drop` performs a best-effort restore.
 
@@ -189,14 +184,14 @@ FlashInfer ships architecture-dependent device code and host wrappers that dispa
 Packaging model:
 
 1. `flashinfer-cubin`: pre-compiled kernel binaries covering supported architectures.
-2. `flashinfer-jit-cache`: pre-built JIT cache bundles for specific CUDA versions.
+2. `flashinfer-jit-cache`: the Python package shim for the CUDA-specific provider wheels.
 3. `flashinfer-python`: Python package that can JIT/download kernels on first use.
 
 Runtime behavior in this Rust integration:
 
-1. Rust calls exported host wrappers such as `__tvm_ffi_gemma_rmsnorm`, `__tvm_ffi_gdn_prefill`, and `__tvm_ffi_append_paged_kv_cache`.
+1. Rust calls exported host wrappers such as `__tvm_ffi_gemma_rmsnorm`, and `__tvm_ffi_append_paged_kv_cache`.
 2. The TVM host wrapper dispatches by kernel variant ABI (dtype, head dims, mask/layout options, etc.) and validates tensor contracts.
-3. GPU architecture selection is usually handled by CUDA loading the matching cubin from the module fatbin (`sm_90a`, `sm_100a`, `sm_120`, etc.).
+3. Rust selects the provider by CUDA compute capability. CUDA selects the device code inside the chosen module.
 4. If the loaded artifact does not contain compatible device code for the active GPU, launch fails and the error is surfaced as `FlashInferError::TvmFfiCall`.
 
 What dispatches what:
@@ -205,26 +200,29 @@ What dispatches what:
 2. Architecture dispatch (CUDA): pick the best embedded cubin for the current device at module load/launch time.
 3. Explicit-arch launchers (exception): some kernels perform manual compute-capability checks and reject unsupported devices directly in host code.
 
-For MHA single prefill, Rust constructs the exact wheel URI from runtime params:
+The v0.7.8 batched MLA provider uses the `_planabi2` URI. Its planner returns
+the plan array and the byte count for the staged integer workspace. Rust uploads
+that workspace on the plan stream and passes the plan array to `run` with unit
+KV scales for the existing FP16/BF16 API.
 
-- `single_prefill_with_kv_cache_dtype_q_{...}_dtype_kv_{...}_dtype_o_{...}_head_dim_qk_{...}_head_dim_vo_{...}_posenc_{...}_use_swa_{...}_use_logits_cap_{...}_f16qk_{...}`
-
-That module is extracted lazily from the wheel and cached per-process by URI.
-
-For paged KV append kernels, Rust resolves fixed symbols from the fixed `page.so` artifact at runtime initialization:
+For paged KV append kernels, Rust resolves fixed symbols from `page.so` on first use:
 
 - `__tvm_ffi_append_paged_kv_cache`
 - `__tvm_ffi_append_paged_mla_kv_cache`
 
-For MHA batched ragged prefill (FA2 path), Rust similarly constructs:
+For batched FA2 paged and ragged attention, the URI ends in `_kv_stride_equal`.
+Both planners pass 21 arguments, including trailing `uniform_q_len = 0` and
+`fixed_uniform_q_len = false`. The query offsets describe variable lengths.
+Rust takes ownership of the returned plan array, passes it to `ragged_run` or
+`paged_run` and releases it once when the plan is dropped.
 
-- `batch_prefill_with_kv_cache_dtype_q_{...}_dtype_kv_{...}_dtype_o_{...}_dtype_idx_i32_head_dim_qk_{...}_head_dim_vo_{...}_posenc_{...}_use_swa_{...}_use_logits_cap_{...}_f16qk_{...}`
-
-It calls `plan` first, converts returned `AnyView` into an owned TVM object, passes that plan object to `ragged_run` or `paged_run`, and decref's it after launch.
-
-For MHA single decode, Rust constructs:
-
-- `single_decode_with_kv_cache_dtype_q_{...}_dtype_kv_{...}_dtype_o_{...}_head_dim_qk_{...}_head_dim_vo_{...}_posenc_{...}_use_swa_{...}_use_logits_cap_{...}`
+The Linux v0.7.8 dispatcher references a tile-32 specialization that the
+`batch_prefill_{paged,ragged}_kernel_inst.jinja` templates omit at widths 64,
+128 and 256. These modules alone use `RTLD_LAZY | RTLD_LOCAL`. Rust verifies
+matching FP16/BF16 types, equal supported head widths and matching KV strides.
+It checks `PrefillPlanInfo.cta_tile_q` at array index 3 against the compiled
+tiles (16, 64, 128) before returning a usable plan. Forced eager linking
+(`LD_BIND_NOW`) fails during module loading.
 
 For MHA batched paged decode, Rust constructs:
 
@@ -234,11 +232,6 @@ Batched decode also uses a two-step host ABI:
 
 1. `plan` (`__tvm_ffi_plan`) to produce opaque plan info.
 2. `run` (`__tvm_ffi_run`) with that plan object and runtime tensors.
-
-Concrete example:
-
-- `gdn_prefill` checks device major capability and only dispatches the SM90A implementation in the current launcher (`flashinfer/csrc/gdn_prefill_launcher.cu`).
-- `single_prefill_with_kv_cache` exports a generic `run` symbol and dispatches variant parameters in host code (`flashinfer/csrc/single_prefill_jit_binding.cu`, `flashinfer/csrc/single_prefill.cu`), while architecture is selected from embedded cubins by CUDA.
 
 Build-from-source note:
 
