@@ -396,6 +396,45 @@ mha_batch_prefill_paged_cudarc_run(
 )?;
 ```
 
+### Uniform query lengths in FA2 CUDA graphs
+
+Paged and ragged batch prefill accept two planning options. Use `uniform_q_len`
+to size the query tile for the number of new query rows **per request**, before
+GQA packing. Set `fixed_uniform_q_len` only when that length is guaranteed for
+every replay of the graph. This lets FlashInfer omit the KV merge when the
+batch has enough query tiles to rule out KV splitting.
+
+```rust
+use flashinfer_rs::MhaBatchPrefillCudarcOptions;
+
+// Single-token decode through the paged prefill kernel.
+let decode = MhaBatchPrefillCudarcOptions {
+    enable_cuda_graph: true,
+    uniform_q_len: 1,
+    fixed_uniform_q_len: true,
+    ..Default::default()
+};
+
+// A separate causal graph for four query rows per request.
+let verify = MhaBatchPrefillCudarcOptions {
+    causal: true,
+    uniform_q_len: 4,
+    ..decode
+};
+```
+
+For the descriptor API, use `.with_enable_cuda_graph(true)`,
+`.with_uniform_q_len(rows)` and `.with_fixed_uniform_q_len(true)` on the plan
+params. Leave the fixed flag false for tile sizing alone. Plan outside capture
+and capture the run call. Include the query length in the graph cache key so
+every replay satisfies the plan. KV lengths may differ.
+
+Planning checks each adjacent difference in `qo_indptr_host`. For example,
+`[0, 4, 8]` accepts `4` and `[0, 3, 8]` rejects it. For mixed batches or graphs
+that may replay mixed lengths, keep the defaults (`0`, `false`). Callers using
+exhaustive struct literals must add both fields. Constructors and
+`..Default::default()` already supply the defaults.
+
 ## API Example: MHA Decode (`cudarc`)
 
 ```rust

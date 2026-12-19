@@ -34,6 +34,45 @@ pub(crate) fn validate_fa2_variant(
     Ok(())
 }
 
+// PrefillSplitQOKVIndptr in attention/scheduler.cuh applies the GQA factor itself.
+// Check the original query rows using the host offsets already read for planning.
+pub(crate) fn validate_uniform_q_len(
+    qo_indptr: &[i32],
+    uniform_q_len: i64,
+    fixed_uniform_q_len: bool,
+) -> Result<(), FlashInferError> {
+    if uniform_q_len < 0 {
+        return Err(FlashInferError::invalid_argument(
+            "uniform_q_len must be >= 0",
+        ));
+    }
+    if uniform_q_len == 0 {
+        if fixed_uniform_q_len {
+            return Err(FlashInferError::invalid_argument(
+                "fixed_uniform_q_len requires a positive uniform_q_len",
+            ));
+        }
+        return Ok(());
+    }
+    for (request, offsets) in qo_indptr.windows(2).enumerate() {
+        let rows = i64::from(offsets[1]) - i64::from(offsets[0]);
+        if rows != uniform_q_len {
+            return Err(FlashInferError::invalid_argument(format!(
+                "qo_indptr_host gives request {request} {rows} query rows, expected uniform_q_len={uniform_q_len}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+// Final two arguments of BatchPrefillWithKVCachePlan in csrc/batch_prefill_jit_binding.cu.
+pub(crate) fn pack_fa2_query_lengths(
+    uniform_q_len: i64,
+    fixed_uniform_q_len: bool,
+) -> [TVMFFIAny; 2] {
+    [any_i64(uniform_q_len), any_bool(fixed_uniform_q_len)]
+}
+
 /// Check the scheduler output before dispatch through a lazily linked FA2 library.
 /// The owning plan stays live throughout this call and releases the result on error.
 pub(crate) fn validate_fa2_plan(
@@ -685,6 +724,12 @@ pub struct MhaBatchPrefillPlanParams {
     pub num_colocated_ctas: i64,
     /// Whether plan generation should support CUDA graph mode.
     pub enable_cuda_graph: bool,
+    /// Query rows per request before GQA packing, or 0 for variable lengths.
+    /// A positive value must match every interval in `qo_indptr_host`.
+    pub uniform_q_len: i64,
+    /// Promise that every replay of this CUDA graph has the same positive
+    /// `uniform_q_len`. Allows FA2 to omit the KV merge when no split is possible.
+    pub fixed_uniform_q_len: bool,
     /// CUDA stream (`cudaStream_t`) used for async launch.
     pub stream: *mut c_void,
 }
@@ -732,6 +777,8 @@ impl MhaBatchPrefillPlanParams {
             disable_split_kv: false,
             num_colocated_ctas: 0,
             enable_cuda_graph: false,
+            uniform_q_len: 0,
+            fixed_uniform_q_len: false,
             stream,
         }
     }
@@ -778,6 +825,18 @@ impl MhaBatchPrefillPlanParams {
 
     pub fn with_enable_cuda_graph(mut self, enable_cuda_graph: bool) -> Self {
         self.enable_cuda_graph = enable_cuda_graph;
+        self
+    }
+
+    /// Set the per-request query row count for CUDA graph tile sizing (0 disables it).
+    pub fn with_uniform_q_len(mut self, uniform_q_len: i64) -> Self {
+        self.uniform_q_len = uniform_q_len;
+        self
+    }
+
+    /// Set only when the same positive query length is guaranteed across graph replays.
+    pub fn with_fixed_uniform_q_len(mut self, fixed_uniform_q_len: bool) -> Self {
+        self.fixed_uniform_q_len = fixed_uniform_q_len;
         self
     }
 
@@ -846,6 +905,7 @@ impl MhaBatchPrefillPlanParams {
         let kv_host = read_host_i32(self.kv_indptr_host)?;
 
         let batch_size = validate_indptr("qo_indptr_host", &qo_host)?;
+        validate_uniform_q_len(&qo_host, self.uniform_q_len, self.fixed_uniform_q_len)?;
         let kv_batch_size = validate_indptr("kv_indptr_host", &kv_host)?;
         if kv_batch_size != batch_size {
             return Err(FlashInferError::invalid_argument(format!(
@@ -1144,6 +1204,8 @@ unsafe fn mha_batch_prefill_plan_with_runtime(
     };
 
     let mut plan_result_any = any_none();
+    let [uniform_q_len, fixed_uniform_q_len] =
+        pack_fa2_query_lengths(params.uniform_q_len, params.fixed_uniform_q_len);
     let plan_args: [TVMFFIAny; 21] = [
         any_dltensor_ptr(&float_workspace_tensor),
         any_dltensor_ptr(&int_workspace_tensor),
@@ -1164,9 +1226,8 @@ unsafe fn mha_batch_prefill_plan_with_runtime(
         any_i64(params.fixed_split_size),
         any_bool(params.disable_split_kv),
         any_i64(params.num_colocated_ctas),
-        // csrc/batch_prefill_jit_binding.cu: variable query lengths from qo_indptr.
-        any_i64(0),      // uniform_q_len
-        any_bool(false), // fixed_uniform_q_len
+        uniform_q_len,
+        fixed_uniform_q_len,
     ];
 
     // SAFETY: stream context API contract comes from TVM-FFI and is validated on load.
@@ -1805,6 +1866,10 @@ pub struct MhaBatchPrefillCudarcOptions {
     pub use_fp16_qk_reduction: bool,
     pub enable_pdl: bool,
     pub enable_cuda_graph: bool,
+    /// Plan only. Query rows per request before GQA packing, or 0 for variable lengths.
+    pub uniform_q_len: i64,
+    /// Plan only. Promise the same positive `uniform_q_len` on every CUDA graph replay.
+    pub fixed_uniform_q_len: bool,
     pub fixed_split_size: i64,
     pub disable_split_kv: bool,
     pub num_colocated_ctas: i64,
@@ -1824,6 +1889,8 @@ impl Default for MhaBatchPrefillCudarcOptions {
             use_fp16_qk_reduction: false,
             enable_pdl: false,
             enable_cuda_graph: false,
+            uniform_q_len: 0,
+            fixed_uniform_q_len: false,
             fixed_split_size: -1,
             disable_split_kv: false,
             num_colocated_ctas: 0,
@@ -1973,6 +2040,8 @@ where
     .with_fixed_split_size(options.fixed_split_size)
     .with_disable_split_kv(options.disable_split_kv)
     .with_enable_cuda_graph(options.enable_cuda_graph)
+    .with_uniform_q_len(options.uniform_q_len)
+    .with_fixed_uniform_q_len(options.fixed_uniform_q_len)
     .with_num_colocated_ctas(options.num_colocated_ctas);
 
     Ok(params)
@@ -2526,15 +2595,52 @@ mod tests {
     }
 
     #[test]
-    fn plan_params_enable_cuda_graph_defaults_false() {
+    fn plan_defaults_to_variable_query_lengths() {
         let params = valid_plan_params();
         assert!(!params.enable_cuda_graph);
+        assert_eq!(params.uniform_q_len, 0);
+        assert!(!params.fixed_uniform_q_len);
     }
 
     #[test]
-    fn plan_params_enable_cuda_graph_setter() {
-        let params = valid_plan_params().with_enable_cuda_graph(true);
+    fn plan_checks_uniform_rows_before_gqa_packing() {
+        let params = valid_plan_params()
+            .with_enable_cuda_graph(true)
+            .with_uniform_q_len(2);
         assert!(params.enable_cuda_graph);
+        params.validate().unwrap();
+        params.with_fixed_uniform_q_len(true).validate().unwrap();
+        assert!(params.with_uniform_q_len(4).validate().is_err());
+        assert!(params.with_uniform_q_len(-1).validate().is_err());
+        assert!(
+            params
+                .with_uniform_q_len(0)
+                .with_fixed_uniform_q_len(true)
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn fa2_query_length_arguments_match_plan_abi() {
+        for (rows, fixed) in [(0, false), (4, false), (1, true), (4, true)] {
+            let [length, flag] = pack_fa2_query_lengths(rows, fixed);
+            assert_eq!(length.type_index, KTVM_FFI_INT);
+            assert_eq!(flag.type_index, crate::ffi::KTVM_FFI_BOOL);
+            // SAFETY: the integer and boolean tags both use the v_int64 field.
+            unsafe {
+                assert_eq!(length.value.v_int64, rows);
+                assert_eq!(flag.value.v_int64, i64::from(fixed));
+            }
+        }
+    }
+
+    #[cfg(feature = "cudarc")]
+    #[test]
+    fn cudarc_defaults_to_variable_query_lengths() {
+        let options = MhaBatchPrefillCudarcOptions::default();
+        assert_eq!(options.uniform_q_len, 0);
+        assert!(!options.fixed_uniform_q_len);
     }
 
     #[test]
