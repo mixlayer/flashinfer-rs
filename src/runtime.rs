@@ -423,7 +423,7 @@ impl FlashInferRuntime {
         Ok(())
     }
 
-    fn device_provider(&self, device_id: i32) -> Result<&'static str, FlashInferError> {
+    pub(crate) fn device_provider(&self, device_id: i32) -> Result<&'static str, FlashInferError> {
         let mut devices = self.device_providers.lock().map_err(|_| {
             FlashInferError::invalid_argument("CUDA device provider cache lock is poisoned")
         })?;
