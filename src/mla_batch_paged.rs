@@ -23,12 +23,13 @@ use std::ffi::c_void;
 use crate::error::FlashInferError;
 use crate::ffi::{
     DLDataType, DLDevice, DLTensor, KDL_BFLOAT, KDL_CPU, KDL_CUDA, KDL_FLOAT, KDL_INT, KDL_UINT,
-    TVMFFIAny, any_bool, any_dltensor_ptr, any_f64, any_i64, any_none, any_object_handle,
+    KTVM_FFI_ARRAY, KTVM_FFI_INT, TVMFFIAny, any_bool, any_dltensor_ptr, any_f64, any_i64,
+    any_none, any_object_handle,
 };
 use crate::mha_batch_prefill::{MhaHostTensor1DI32Desc, MhaHostTensor1DU8Desc, MhaTensor1DI32Desc};
 use crate::mha_prefill::{MhaMaskMode, MhaTensor1DU8Desc, MhaTensor2DF32Desc};
 use crate::norm::DType;
-use crate::runtime::FlashInferRuntime;
+use crate::runtime::{AnyObjectGuard, FlashInferRuntime};
 
 /// FlashInfer MLA kernel backend selector. Maps to the URI suffix:
 /// `Fa2` -> default, `Hopper` -> appends `_sm90`.
@@ -321,6 +322,7 @@ pub struct MlaBatchPagedAttentionPlanParams {
     /// Int workspace on device, rank-1 u8.
     pub int_workspace: MhaTensor1DU8Desc,
     /// Page-locked int workspace on host, rank-1 u8.
+    /// Keep it alive and unchanged until the plan's queued upload completes.
     pub page_locked_int_workspace: MhaHostTensor1DU8Desc,
     /// Number of attention heads (rank-local for TP).
     pub num_heads: i64,
@@ -484,9 +486,9 @@ impl MlaBatchPagedAttentionPlanParams {
         // Mirrors `flashinfer/jit/attention/modules.py::get_batch_mla_uri`:
         //   batch_mla_attention_dtype_q_{q}_dtype_kv_{kv}_dtype_o_{o}
         //   _dtype_idx_{idx}_head_dim_ckv_{ckv}_head_dim_kpe_{kpe}
-        //   _profiler_{prof}[ _sm90 ]
+        //   _profiler_{prof}_planabi2[ _sm90 ]
         let mut uri = format!(
-            "batch_mla_attention_dtype_q_{}_dtype_kv_{}_dtype_o_{}_dtype_idx_i32_head_dim_ckv_{}_head_dim_kpe_{}_profiler_{}",
+            "batch_mla_attention_dtype_q_{}_dtype_kv_{}_dtype_o_{}_dtype_idx_i32_head_dim_ckv_{}_head_dim_kpe_{}_profiler_{}_planabi2",
             dtype_filename(self.q_dtype),
             dtype_filename(self.kv_dtype),
             dtype_filename(self.o_dtype),
@@ -653,7 +655,12 @@ unsafe fn mla_batch_paged_plan_with_runtime(
         &mut float_ws_strides,
     );
 
-    let mut int_ws_shape = [params.int_workspace.len];
+    // The C++ planner uses this size when it writes scheduler data to host memory.
+    let workspace_bytes = params
+        .int_workspace
+        .len
+        .min(params.page_locked_int_workspace.len);
+    let mut int_ws_shape = [workspace_bytes];
     let mut int_ws_strides = [params.int_workspace.stride];
     let int_ws_t = device_u8_dl_tensor(
         params.int_workspace.ptr,
@@ -693,16 +700,45 @@ unsafe fn mla_batch_paged_plan_with_runtime(
     let call_result = (|| -> Result<MlaBatchPagedAttentionPlan, FlashInferError> {
         // SAFETY: argument packing follows TVMFFIAny ABI.
         unsafe {
-            runtime.call_batch_mla_plan(
+            runtime.call_kernel(
+                params.device_id,
                 &kernel_uri,
-                plan_args.as_ptr(),
-                plan_args.len() as i32,
-                &mut plan_result_any as *mut _,
+                "__tvm_ffi_plan",
+                &plan_args,
+                &mut plan_result_any,
             )?;
         }
-        // TVM safe-call plan results are already owned Any values.
-        let plan_result = std::mem::replace(&mut plan_result_any, any_none());
-        Ok(MlaBatchPagedAttentionPlan {
+        // v0.7.8 returns (plan_info, staged_int_workspace_bytes) and leaves the
+        // scheduler data in the host workspace for the caller to upload.
+        let _tuple_guard = AnyObjectGuard::new(runtime, &plan_result_any);
+        // SAFETY: the planabi2 tuple contains the byte count at index one.
+        let staged_bytes = unsafe { runtime.array_get_item(plan_result_any, 1)? };
+        let _staged_bytes_guard = AnyObjectGuard::new(runtime, &staged_bytes);
+        if staged_bytes.type_index != KTVM_FFI_INT {
+            return Err(FlashInferError::invalid_argument(
+                "MLA plan workspace size is not an integer",
+            ));
+        }
+        // SAFETY: the preceding type check identifies the active union field.
+        let staged_bytes = unsafe { staged_bytes.value.v_int64 };
+        let staged_bytes = usize::try_from(staged_bytes)
+            .ok()
+            .filter(|&bytes| bytes as u64 <= workspace_bytes as u64)
+            .ok_or_else(|| {
+                FlashInferError::invalid_argument(
+                    "MLA plan workspace size exceeds the host or device buffer",
+                )
+            })?;
+
+        // SAFETY: the tuple has a plan array at index zero in the planabi2 ABI.
+        let plan_result = unsafe { runtime.array_get_item(plan_result_any, 0)? };
+        if plan_result.type_index != KTVM_FFI_ARRAY {
+            let _result_guard = AnyObjectGuard::new(runtime, &plan_result);
+            return Err(FlashInferError::invalid_argument(
+                "MLA planning did not return a plan array",
+            ));
+        }
+        let plan = MlaBatchPagedAttentionPlan {
             runtime,
             plan_result,
             kernel_uri,
@@ -718,7 +754,19 @@ unsafe fn mla_batch_paged_plan_with_runtime(
             causal: params.causal,
             float_workspace_len: params.float_workspace.len,
             int_workspace_len: params.int_workspace.len,
-        })
+        };
+        // SAFETY: both workspaces can hold staged_bytes and the caller keeps them
+        // live until the stream finishes. Run uses the same stream or a dependency.
+        unsafe {
+            runtime.copy_host_to_device_async(
+                params.device_id,
+                params.int_workspace.ptr.cast_mut(),
+                params.page_locked_int_workspace.ptr,
+                staged_bytes,
+                params.stream,
+            )?;
+        }
+        Ok(plan)
     })();
 
     let restore_result = restore_guard.restore_now();
@@ -877,7 +925,7 @@ unsafe fn mla_batch_paged_run_with_runtime(
     //   (float_ws, int_ws, plan_info, q_nope, q_pe, ckv, kpe, kv_indices,
     //    o, maybe_lse, mask_mode_code, num_heads, page_size, sm_scale,
     //    return_lse_base_on_e)
-    let run_args: [TVMFFIAny; 15] = [
+    let run_args: [TVMFFIAny; 18] = [
         any_dltensor_ptr(&float_ws_t),
         any_dltensor_ptr(&int_ws_t),
         plan.plan_result,
@@ -893,6 +941,9 @@ unsafe fn mla_batch_paged_run_with_runtime(
         any_i64(params.page_size),
         any_f64(params.sm_scale),
         any_bool(params.return_lse_base_on_e),
+        any_f64(1.0), // ckv_scale
+        any_f64(1.0), // kpe_scale
+        any_none(),   // optional CKV scale tensor
     ];
 
     // SAFETY: stream context API contract comes from TVM-FFI and is validated on load.
@@ -902,11 +953,12 @@ unsafe fn mla_batch_paged_run_with_runtime(
 
     // SAFETY: argument packing follows TVMFFIAny ABI.
     let call_result = unsafe {
-        runtime.call_batch_mla_run(
+        runtime.call_kernel(
+            params.q_nope.device_id,
             &plan.kernel_uri,
-            run_args.as_ptr(),
-            run_args.len() as i32,
-            &mut run_result as *mut _,
+            "__tvm_ffi_run",
+            &run_args,
+            &mut run_result,
         )
     };
     let restore_result = restore_guard.restore_now();

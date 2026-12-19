@@ -1,7 +1,9 @@
 #![cfg(feature = "cudarc")]
 
 use cudarc::driver::CudaContext;
-use flashinfer_rs::{TOPK_ROW_STATES_BYTES, TopKDType, TopKOptions, TopKTieBreak, top_k_cudarc};
+use flashinfer_rs::{
+    FlashInferError, TOPK_ROW_STATES_BYTES, TopKDType, TopKOptions, TopKTieBreak, top_k_cudarc,
+};
 
 fn should_run_gpu_tests() -> bool {
     std::env::var("FLASHINFER_RS_RUN_GPU_TESTS").ok().as_deref() == Some("1")
@@ -38,48 +40,62 @@ fn deterministic_topk_wheel_symbol_launch_smoke() {
     let mut row_states = stream
         .alloc_zeros::<u8>(TOPK_ROW_STATES_BYTES)
         .expect("allocate row states");
-    let options = TopKOptions {
-        sorted_output: true,
-        deterministic: true,
-        tie_break: TopKTieBreak::Small,
-        dsa_graph_safe: false,
-    };
+    for tie_break in [TopKTieBreak::None, TopKTieBreak::Small] {
+        let options = TopKOptions {
+            sorted_output: true,
+            deterministic: true,
+            tie_break,
+            dsa_graph_safe: false,
+        };
 
-    let mut reference = None;
-    for _ in 0..3 {
-        top_k_cudarc(
-            stream.as_ref(),
-            &input,
-            &mut output_indices,
-            &mut output_values,
-            &mut row_states,
-            rows,
-            vocab_size,
-            top_k,
-            TopKDType::F32,
-            options,
-        )
-        .expect("launch deterministic top-k");
-        stream.synchronize().expect("synchronize top-k");
-        let indices = stream
-            .clone_dtoh(&output_indices)
-            .expect("copy output indices");
-        if let Some(reference) = &reference {
-            assert_eq!(&indices, reference);
-        } else {
-            reference = Some(indices.clone());
+        let mut reference = None;
+        for _ in 0..3 {
+            let launch = top_k_cudarc(
+                stream.as_ref(),
+                &input,
+                &mut output_indices,
+                &mut output_values,
+                &mut row_states,
+                rows,
+                vocab_size,
+                top_k,
+                TopKDType::F32,
+                options,
+            );
+            if tie_break == TopKTieBreak::Small
+                && matches!(&launch, Err(FlashInferError::TvmFfiCall { message, .. })
+                    if message.ends_with("operation not supported"))
+            {
+                eprintln!("skipping explicit tie-breaking on a GPU without filtered top-k support");
+                break;
+            }
+            launch.expect("launch deterministic top-k");
+            stream.synchronize().expect("synchronize top-k");
+            let mut indices = stream
+                .clone_dtoh(&output_indices)
+                .expect("copy output indices");
+            if let Some(reference) = &reference {
+                assert_eq!(&indices, reference);
+            } else {
+                reference = Some(indices.clone());
+            }
+
+            let tied = &mut indices[..top_k];
+            tied.sort_unstable();
+            if tie_break == TopKTieBreak::Small {
+                assert_eq!(tied, (0..top_k as i32).collect::<Vec<_>>());
+            } else {
+                assert!(tied.iter().all(|index| (0..32).contains(index)));
+                assert!(tied.windows(2).all(|pair| pair[0] < pair[1]));
+            }
+            assert_eq!(
+                &indices[top_k..],
+                &(0..top_k)
+                    .rev()
+                    .map(|rank| 100 + rank as i32)
+                    .collect::<Vec<_>>()
+            );
         }
-
-        let mut tied = indices[..top_k].to_vec();
-        tied.sort_unstable();
-        assert_eq!(tied, (0..top_k as i32).collect::<Vec<_>>());
-        assert_eq!(
-            &indices[top_k..],
-            &(0..top_k)
-                .rev()
-                .map(|rank| 100 + rank as i32)
-                .collect::<Vec<_>>()
-        );
     }
 }
 

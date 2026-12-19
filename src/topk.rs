@@ -1,6 +1,6 @@
 //! Bindings for the fixed `topk/topk.so` module in the pinned JIT-cache wheel.
 //!
-//! The tensor and argument contracts follow FlashInfer v0.6.12's
+//! The tensor and argument contracts follow FlashInfer v0.7.8's
 //! `csrc/flashinfer_topk_binding.cu`, `csrc/topk.cu`, and `flashinfer/topk.py`.
 
 use std::ffi::c_void;
@@ -248,9 +248,16 @@ pub fn top_k(params: &TopKParams) -> Result<(), FlashInferError> {
     let previous_stream = unsafe { runtime.set_stream(params.input.device_id, params.stream)? };
     let mut restore_guard =
         StreamRestoreGuard::new(runtime, params.input.device_id, previous_stream);
-    // SAFETY: argument order exactly matches FlashInfer v0.6.12's typed export.
-    let call_result =
-        unsafe { runtime.call_radix_topk(args.as_ptr(), args.len() as i32, &mut result as *mut _) };
+    // SAFETY: argument order matches the FlashInfer v0.7.8 typed export.
+    let call_result = unsafe {
+        runtime.call_kernel(
+            params.input.device_id,
+            "topk",
+            "__tvm_ffi_radix_topk",
+            &args,
+            &mut result,
+        )
+    };
     let restore_result = restore_guard.restore_now();
 
     match (call_result, restore_result) {
@@ -558,6 +565,7 @@ fn dl_i32() -> DLDataType {
     }
 }
 
+#[cfg(feature = "cudarc")]
 fn to_i64(value: usize, name: &str) -> Result<i64, FlashInferError> {
     i64::try_from(value)
         .map_err(|_| FlashInferError::invalid_argument(format!("{name} does not fit in i64")))

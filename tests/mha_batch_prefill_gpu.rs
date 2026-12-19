@@ -25,7 +25,7 @@ fn gpu_smoke_launch_batch_prefill_ragged() {
     let stream = ctx.new_stream().expect("create stream");
 
     let qo_indptr_host = vec![0_i32, 2, 3];
-    let kv_indptr_host = vec![0_i32, 3, 5];
+    let kv_indptr_host = vec![0_i32, 3, 4];
 
     let qo_total = *qo_indptr_host.last().expect("qo last") as usize;
     let kv_total = *kv_indptr_host.last().expect("kv last") as usize;
@@ -107,5 +107,17 @@ fn gpu_smoke_launch_batch_prefill_ragged() {
     )
     .expect("run batch prefill ragged");
 
-    stream.synchronize().expect("synchronize");
+    // The second request has one KV token. Each query head must recover
+    // that token's value from its own KV group, even in a mixed batch.
+    let out = stream.clone_dtoh(&out_dev).expect("read attention output");
+    let kv_token = kv_indptr_host[1] as usize;
+    for head in 0..num_qo_heads {
+        let kv_head = head / (num_qo_heads / num_kv_heads);
+        let src = (kv_token * num_kv_heads + kv_head) * head_dim_vo;
+        let dst = ((qo_total - 1) * num_qo_heads + head) * head_dim_vo;
+        assert_eq!(
+            &out[dst..dst + head_dim_vo],
+            &v_host[src..src + head_dim_vo]
+        );
+    }
 }

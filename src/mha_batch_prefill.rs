@@ -3,15 +3,71 @@ use std::ffi::c_void;
 use crate::error::FlashInferError;
 use crate::ffi::{
     DLDataType, DLDevice, DLTensor, KDL_BFLOAT, KDL_CPU, KDL_CUDA, KDL_FLOAT, KDL_FLOAT8_E4M3FN,
-    KDL_INT, KDL_UINT, TVMFFIAny, any_bool, any_dltensor_ptr, any_f64, any_i64, any_none,
-    any_object_handle,
+    KDL_INT, KDL_UINT, KTVM_FFI_ARRAY, KTVM_FFI_INT, TVMFFIAny, any_bool, any_dltensor_ptr,
+    any_f64, any_i64, any_none, any_object_handle,
 };
 use crate::mha_prefill::{
     MhaMaskMode, MhaPosEncodingMode, MhaQkvLayout, MhaTensor1DF32Desc, MhaTensor1DU8Desc,
     MhaTensor2DF32Desc, MhaTensor3DDesc,
 };
 use crate::norm::DType;
-use crate::runtime::FlashInferRuntime;
+use crate::runtime::{AnyObjectGuard, FlashInferRuntime};
+
+/// Restrict FA2 to the matching-dtype variants in the v0.7.8 provider wheels.
+pub(crate) fn validate_fa2_variant(
+    dtype: DType,
+    head_dim_qk: i64,
+    head_dim_vo: i64,
+    pos_encoding: MhaPosEncodingMode,
+    fp16_qk_reduction: bool,
+) -> Result<(), FlashInferError> {
+    if !matches!(dtype, DType::F16 | DType::BF16)
+        || head_dim_qk != head_dim_vo
+        || !matches!(head_dim_vo, 64 | 128 | 256)
+        || pos_encoding != MhaPosEncodingMode::None
+        || fp16_qk_reduction
+    {
+        return Err(FlashInferError::invalid_argument(
+            "FA2 requires F16/BF16, equal QK and VO widths of 64, 128 or 256, no positional encoding and FP32 QK reduction",
+        ));
+    }
+    Ok(())
+}
+
+/// Check the scheduler output before dispatch through a lazily linked FA2 library.
+/// The owning plan stays live throughout this call and releases the result on error.
+pub(crate) fn validate_fa2_plan(
+    runtime: &FlashInferRuntime,
+    plan: TVMFFIAny,
+) -> Result<(), FlashInferError> {
+    if plan.type_index != KTVM_FFI_ARRAY {
+        return Err(FlashInferError::invalid_argument(
+            "FA2 planning did not return a plan array",
+        ));
+    }
+    // SAFETY: PrefillPlanInfo::FromVector in attention/scheduler.cuh reads
+    // cta_tile_q at index 3. ArrayGetItem returns an owned Any.
+    let tile = unsafe { runtime.array_get_item(plan, 3)? };
+    let _guard = AnyObjectGuard::new(runtime, &tile);
+    validate_fa2_tile(tile)
+}
+
+fn validate_fa2_tile(tile: TVMFFIAny) -> Result<(), FlashInferError> {
+    if tile.type_index != KTVM_FFI_INT {
+        return Err(FlashInferError::invalid_argument(
+            "invalid FA2 plan tile type",
+        ));
+    }
+    // SAFETY: the type check selects the integer union field. Linux
+    // batch_prefill_{paged,ragged}_kernel_inst.jinja omit tile 32 at these widths.
+    let tile = unsafe { tile.value.v_int64 };
+    if !matches!(tile, 16 | 64 | 128) {
+        return Err(FlashInferError::invalid_argument(format!(
+            "the pinned FA2 module does not contain tile {tile}"
+        )));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct MhaTensor1DI32Desc {
@@ -62,7 +118,7 @@ pub struct MhaBatchPrefillParams {
     /// - `NHD`: `[kv_indptr[-1], num_kv_heads, head_dim_qk]`
     /// - `HND`: `[num_kv_heads, kv_indptr[-1], head_dim_qk]`.
     pub k: MhaTensor3DDesc,
-    /// Value tensor, rank-3:
+    /// Value tensor with the same strides as the key tensor, rank-3:
     /// - `NHD`: `[kv_indptr[-1], num_kv_heads, head_dim_vo]`
     /// - `HND`: `[num_kv_heads, kv_indptr[-1], head_dim_vo]`.
     pub v: MhaTensor3DDesc,
@@ -94,7 +150,7 @@ pub struct MhaBatchPrefillParams {
     pub mask_mode: MhaMaskMode,
     /// KV layout enum (`NHD` or `HND`).
     pub kv_layout: MhaQkvLayout,
-    /// Positional encoding mode enum.
+    /// The shipped FA2 variants require `MhaPosEncodingMode::None`.
     pub pos_encoding_mode: MhaPosEncodingMode,
     /// Left sliding-window size; `-1` disables sliding window.
     pub window_left: i64,
@@ -108,7 +164,7 @@ pub struct MhaBatchPrefillParams {
     pub rope_theta: f64,
     /// Zero-padded token-position length for multi-item metadata.
     pub token_pos_in_items_len: i64,
-    /// Whether to enable fp16 QK reduction in compatible kernels.
+    /// Must be false for the shipped FA2 variants (FP32 QK reduction).
     pub use_fp16_qk_reduction: bool,
     /// Whether to enable Programmatic Dependent Launch.
     pub enable_pdl: bool,
@@ -307,6 +363,12 @@ impl MhaBatchPrefillParams {
             ));
         }
 
+        if self.k.stride0 != self.v.stride0 || self.k.stride1 != self.v.stride1 {
+            return Err(FlashInferError::invalid_argument(
+                "k and v must have identical strides",
+            ));
+        }
+
         if self.q.dtype != self.k.dtype
             || self.q.dtype != self.v.dtype
             || self.q.dtype != self.out.dtype
@@ -315,11 +377,13 @@ impl MhaBatchPrefillParams {
                 "q/k/v/out dtype mismatch",
             ));
         }
-        if self.use_fp16_qk_reduction && self.q.dtype != DType::F16 {
-            return Err(FlashInferError::invalid_argument(
-                "use_fp16_qk_reduction requires dtype F16",
-            ));
-        }
+        validate_fa2_variant(
+            self.q.dtype,
+            self.q.dim2,
+            self.out.dim2,
+            self.pos_encoding_mode,
+            self.use_fp16_qk_reduction,
+        )?;
 
         if self.qo_indptr.len != self.kv_indptr.len {
             return Err(FlashInferError::invalid_argument(
@@ -555,7 +619,7 @@ impl MhaBatchPrefillParams {
 
     fn kernel_uri(&self) -> String {
         format!(
-            "batch_prefill_with_kv_cache_dtype_q_{}_dtype_kv_{}_dtype_o_{}_dtype_idx_i32_head_dim_qk_{}_head_dim_vo_{}_posenc_{}_use_swa_{}_use_logits_cap_{}_f16qk_{}",
+            "batch_prefill_with_kv_cache_dtype_q_{}_dtype_kv_{}_dtype_o_{}_dtype_idx_i32_head_dim_qk_{}_head_dim_vo_{}_posenc_{}_use_swa_{}_use_logits_cap_{}_f16qk_{}_kv_stride_equal",
             dtype_filename(self.q.dtype),
             dtype_filename(self.k.dtype),
             dtype_filename(self.out.dtype),
@@ -591,7 +655,7 @@ pub struct MhaBatchPrefillPlanParams {
     pub num_qo_heads: i64,
     /// Number of KV heads.
     pub num_kv_heads: i64,
-    /// Query/key head dimension.
+    /// Query/key and value/output widths must match and be 64, 128 or 256.
     pub head_dim_qk: i64,
     /// Value/output head dimension.
     pub head_dim_vo: i64,
@@ -605,13 +669,13 @@ pub struct MhaBatchPrefillPlanParams {
     pub device_id: i32,
     /// Causal flag used by planning (`plan`) stage.
     pub causal: bool,
-    /// Positional encoding mode enum.
+    /// The shipped FA2 variants require `MhaPosEncodingMode::None`.
     pub pos_encoding_mode: MhaPosEncodingMode,
     /// Left sliding-window size; `-1` disables sliding window.
     pub window_left: i64,
     /// Logits soft cap value; `> 0` enables capping.
     pub logits_soft_cap: f64,
-    /// Whether to enable fp16 QK reduction in compatible kernels.
+    /// Must be false for the shipped FA2 variants (FP32 QK reduction).
     pub use_fp16_qk_reduction: bool,
     /// FA2 fixed split size; `-1` means auto.
     pub fixed_split_size: i64,
@@ -762,11 +826,13 @@ impl MhaBatchPrefillPlanParams {
         if self.q_dtype != self.kv_dtype || self.q_dtype != self.out_dtype {
             return Err(FlashInferError::invalid_argument("q/kv/out dtype mismatch"));
         }
-        if self.use_fp16_qk_reduction && self.q_dtype != DType::F16 {
-            return Err(FlashInferError::invalid_argument(
-                "use_fp16_qk_reduction requires dtype F16",
-            ));
-        }
+        validate_fa2_variant(
+            self.q_dtype,
+            self.head_dim_qk,
+            self.head_dim_vo,
+            self.pos_encoding_mode,
+            self.use_fp16_qk_reduction,
+        )?;
 
         if self.float_workspace.device_id != self.device_id
             || self.int_workspace.device_id != self.device_id
@@ -821,7 +887,7 @@ impl MhaBatchPrefillPlanParams {
 
     fn kernel_uri(&self) -> String {
         format!(
-            "batch_prefill_with_kv_cache_dtype_q_{}_dtype_kv_{}_dtype_o_{}_dtype_idx_i32_head_dim_qk_{}_head_dim_vo_{}_posenc_{}_use_swa_{}_use_logits_cap_{}_f16qk_{}",
+            "batch_prefill_with_kv_cache_dtype_q_{}_dtype_kv_{}_dtype_o_{}_dtype_idx_i32_head_dim_qk_{}_head_dim_vo_{}_posenc_{}_use_swa_{}_use_logits_cap_{}_f16qk_{}_kv_stride_equal",
             dtype_filename(self.q_dtype),
             dtype_filename(self.kv_dtype),
             dtype_filename(self.out_dtype),
@@ -1078,7 +1144,7 @@ unsafe fn mha_batch_prefill_plan_with_runtime(
     };
 
     let mut plan_result_any = any_none();
-    let plan_args: [TVMFFIAny; 19] = [
+    let plan_args: [TVMFFIAny; 21] = [
         any_dltensor_ptr(&float_workspace_tensor),
         any_dltensor_ptr(&int_workspace_tensor),
         any_dltensor_ptr(&page_locked_int_workspace_tensor),
@@ -1098,6 +1164,9 @@ unsafe fn mha_batch_prefill_plan_with_runtime(
         any_i64(params.fixed_split_size),
         any_bool(params.disable_split_kv),
         any_i64(params.num_colocated_ctas),
+        // csrc/batch_prefill_jit_binding.cu: variable query lengths from qo_indptr.
+        any_i64(0),      // uniform_q_len
+        any_bool(false), // fixed_uniform_q_len
     ];
 
     // SAFETY: stream context API contract comes from TVM-FFI and is validated on load.
@@ -1107,17 +1176,18 @@ unsafe fn mha_batch_prefill_plan_with_runtime(
     let call_result = (|| -> Result<MhaBatchPrefillPlan, FlashInferError> {
         // SAFETY: argument packing follows TVMFFIAny ABI.
         unsafe {
-            runtime.call_batch_prefill_plan(
+            runtime.call_kernel(
+                params.device_id,
                 &kernel_uri,
-                plan_args.as_ptr(),
-                plan_args.len() as i32,
-                &mut plan_result_any as *mut _,
+                "__tvm_ffi_plan",
+                &plan_args,
+                &mut plan_result_any,
             )?;
         }
 
         // TVM safe-call plan results are already owned Any values.
         let plan_result = std::mem::replace(&mut plan_result_any, any_none());
-        Ok(MhaBatchPrefillPlan {
+        let plan = MhaBatchPrefillPlan {
             runtime,
             plan_result,
             kernel_uri,
@@ -1136,7 +1206,9 @@ unsafe fn mha_batch_prefill_plan_with_runtime(
             use_fp16_qk_reduction: params.use_fp16_qk_reduction,
             float_workspace_len: params.float_workspace.len,
             int_workspace_len: params.int_workspace.len,
-        })
+        };
+        validate_fa2_plan(runtime, plan.plan_result)?;
+        Ok(plan)
     })();
 
     let restore_result = restore_guard.restore_now();
@@ -1463,7 +1535,7 @@ unsafe fn mha_batch_prefill_run_with_runtime(
         prefix_len_any,
         token_pos_any,
         max_item_len_any,
-        // FlashInfer v0.6.12 added optional NVFP4 K/V cache scale tensors.
+        // Optional NVFP4 K/V cache scale tensors.
         any_none(),
         any_none(),
         any_f64(params.logits_soft_cap),
@@ -1479,11 +1551,12 @@ unsafe fn mha_batch_prefill_run_with_runtime(
 
     // SAFETY: argument packing follows TVMFFIAny ABI.
     let call_result = unsafe {
-        runtime.call_batch_prefill_ragged(
+        runtime.call_kernel(
+            params.q.device_id,
             &plan.kernel_uri,
-            run_args.as_ptr(),
-            run_args.len() as i32,
-            &mut run_result as *mut _,
+            "__tvm_ffi_ragged_run",
+            &run_args,
+            &mut run_result,
         )
     };
     let restore_result = restore_guard.restore_now();
@@ -2404,6 +2477,22 @@ mod tests {
     }
 
     #[test]
+    fn fa2_checks_the_actual_tile_before_launch() {
+        for tile in [16, 64, 128] {
+            validate_fa2_tile(any_i64(tile)).unwrap();
+        }
+        assert!(validate_fa2_tile(any_i64(32)).is_err());
+        assert!(validate_fa2_tile(any_none()).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_unequal_kv_strides() {
+        let mut params = valid_params();
+        params.v.stride0 += 1;
+        assert!(params.validate().is_err());
+    }
+
+    #[test]
     fn validate_rejects_indptr_stride_mismatch() {
         let mut params = valid_params();
         params.qo_indptr.stride = 2;
@@ -2449,8 +2538,31 @@ mod tests {
     }
 
     #[test]
+    fn plan_rejects_unavailable_fa2_variants() {
+        let mut params = valid_plan_params();
+        params.head_dim_vo = 512;
+        assert!(params.validate().is_err());
+        params.head_dim_qk = 512;
+        assert!(params.validate().is_err());
+        assert!(
+            valid_plan_params()
+                .with_fp16_qk_reduction(true)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            valid_plan_params()
+                .with_pos_encoding_mode(MhaPosEncodingMode::RoPELlama)
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
     fn kernel_uri_matches_expected_pattern() {
         let uri = valid_params().kernel_uri();
+        assert!(uri.ends_with("_kv_stride_equal"));
+        assert_eq!(valid_plan_params().kernel_uri(), uri);
         assert!(uri.contains("batch_prefill_with_kv_cache_dtype_q_f16"));
         assert!(uri.contains("dtype_idx_i32"));
         assert!(uri.contains("head_dim_qk_128"));

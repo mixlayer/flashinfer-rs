@@ -1,6 +1,6 @@
 #![cfg(feature = "cudarc")]
 
-use cudarc::driver::CudaContext;
+use cudarc::driver::{CudaContext, sys};
 use flashinfer_rs::norm::{DType, gemma_rmsnorm_cudarc};
 
 fn should_run_gpu_tests() -> bool {
@@ -140,10 +140,12 @@ fn gpu_async_launch_behavior() {
     }
 
     let rows = 256;
-    let cols = 4096;
+    let cols = 3072;
     let eps = 1e-6;
 
     let ctx = CudaContext::new(0).expect("create cuda context");
+    // SAFETY: this test accesses every allocation from the same stream.
+    unsafe { ctx.disable_event_tracking() };
     let stream = ctx.new_stream().expect("create stream");
 
     let input_host = vec![encode(0.125, DType::F16); rows * cols];
@@ -158,25 +160,34 @@ fn gpu_async_launch_behavior() {
         .alloc_zeros::<u16>(rows * cols)
         .expect("allocate out buffer");
 
-    for _ in 0..4 {
+    let launch = |out: &mut _| {
         gemma_rmsnorm_cudarc(
             stream.as_ref(),
             &input_dev,
             &weight_dev,
-            &mut out_dev,
+            out,
             rows,
             cols,
             DType::F16,
             eps,
         )
-        .expect("launch gemma_rmsnorm");
-    }
+        .expect("launch gemma_rmsnorm")
+    };
 
-    let event = stream.record_event(None).expect("record event");
-    assert!(
-        !event.is_complete(),
-        "work queue completed immediately; expected asynchronous launch behavior"
-    );
+    launch(&mut out_dev);
+    stream.memset_zeros(&mut out_dev).expect("clear output");
+    stream.synchronize().expect("finish warmup");
 
-    stream.synchronize().expect("synchronize stream");
+    // Stream synchronization inside the launch would invalidate capture.
+    stream
+        .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+        .expect("begin CUDA graph capture");
+    launch(&mut out_dev);
+    let graph = stream
+        .end_capture(sys::CUgraphInstantiate_flags(0))
+        .expect("end CUDA graph capture")
+        .expect("captured RMSNorm graph");
+    graph.launch().expect("replay RMSNorm graph");
+    let output = stream.clone_dtoh(&out_dev).expect("copy graph output");
+    assert_eq!(output[0], encode(1.0, DType::F16));
 }
