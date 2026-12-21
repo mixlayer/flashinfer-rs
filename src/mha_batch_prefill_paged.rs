@@ -108,6 +108,7 @@ pub struct MhaTensor4DDesc {
 #[derive(Debug, Clone, Copy)]
 pub struct MhaBatchPagedPrefillParams {
     /// Query tensor, rank-3: `[qo_indptr[-1], num_qo_heads, head_dim_qk]`.
+    /// FA3 requires a 16-byte aligned base and token/head strides in multiples of 16 bytes.
     pub q: MhaTensor3DDesc,
     /// Paged key cache, rank-4:
     /// - `NHD`: `[num_pages, page_size, num_kv_heads, head_dim_qk]`
@@ -1019,12 +1020,31 @@ impl Drop for MhaBatchPagedPrefillPlan {
     }
 }
 
+// hopper/sparse_mainloop.cuh builds a TMA descriptor for Q even with paged KV.
+fn validate_fa3_query(q: MhaTensor3DDesc) -> Result<(), FlashInferError> {
+    if !q.ptr.addr().is_multiple_of(16) {
+        return Err(FlashInferError::invalid_argument(
+            "FA3 query pointer must be 16-byte aligned",
+        ));
+    }
+    // cuTensorMapEncodeTiled takes byte strides. Both supported query types are 16-bit.
+    for stride in [q.stride0, q.stride1] {
+        if !(1..(1 << 39)).contains(&stride) || stride % 8 != 0 {
+            return Err(FlashInferError::invalid_argument(
+                "FA3 query token and head strides must be positive multiples of 16 bytes below 2^40 bytes",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl MhaBatchPagedPrefillPlan {
     fn validate_run_compatibility(
         &self,
         params: &MhaBatchPagedPrefillParams,
     ) -> Result<(), FlashInferError> {
         if self.backend == MhaPagedPrefillBackend::Fa3 {
+            validate_fa3_query(params.q)?;
             let expected = if self.causal {
                 MhaMaskMode::Causal
             } else {
@@ -2842,6 +2862,28 @@ mod tests {
                 .validate()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn fa3_checks_query_alignment_and_allows_padded_heads() {
+        for dtype in [DType::F16, DType::BF16] {
+            let check = |address, stride0, stride1| {
+                validate_fa3_query(MhaTensor3DDesc {
+                    ptr: std::ptr::without_provenance(address),
+                    dtype,
+                    stride0,
+                    stride1,
+                    ..valid_params().q
+                })
+            };
+            check(0x1000, 1024, 128).unwrap();
+            check(0x1000, 1088, 136).unwrap();
+            assert!(check(0x1002, 1024, 128).is_err());
+            assert!(check(0x1000, 1032, 129).is_err());
+            assert!(check(0x1000, 1025, 128).is_err());
+            assert!(check(0x1000, -8, 128).is_err());
+            assert!(check(0x1000, 1 << 39, 128).is_err());
+        }
     }
 
     #[test]

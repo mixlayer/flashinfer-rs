@@ -406,7 +406,9 @@ separate CUDA graph per backend and keep the planned causal mask at run time.
 Ragged prefill still uses FA2.
 
 FA3 accepts matching F16 or BF16 tensors with equal QK and VO head dimensions
-of 64, 128 or 256. It requires a causal or noncausal mask without ALiBi.
+of 64, 128 or 256. The query base address must be 16-byte aligned, and its
+token and head strides must be multiples of eight elements. Padded heads are
+supported. FA3 requires a causal or noncausal mask without ALiBi.
 Leave FA2 split-KV, colocated CTA and uniform query settings at their defaults.
 A request for FA3 on other GPUs returns an error. Benchmark short queries
 and long prefills separately before choosing a policy.
