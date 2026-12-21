@@ -407,8 +407,10 @@ Ragged prefill still uses FA2.
 
 FA3 accepts matching F16 or BF16 tensors with equal QK and VO head dimensions
 of 64, 128 or 256. The query base address must be 16-byte aligned, and its
-token and head strides must be multiples of eight elements. Padded heads are
-supported. FA3 requires a causal or noncausal mask without ALiBi.
+token and head strides must be multiples of eight elements. The cudarc wrapper
+requires packed queries with head stride `head_dim_qk`. For padded heads, pass
+the actual strides in `MhaTensor3DDesc` to `mha_batch_prefill_paged_run`.
+FA3 requires a causal or noncausal mask without ALiBi.
 Leave FA2 split-KV, colocated CTA and uniform query settings at their defaults.
 A request for FA3 on other GPUs returns an error. Benchmark short queries
 and long prefills separately before choosing a policy.
