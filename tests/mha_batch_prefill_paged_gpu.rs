@@ -2,8 +2,8 @@
 
 use cudarc::driver::{CudaContext, sys};
 use flashinfer_rs::{
-    DType, MhaBatchPrefillCudarcOptions, MhaQkvLayout, mha_batch_prefill_paged_cudarc_plan,
-    mha_batch_prefill_paged_cudarc_run,
+    DType, MhaBatchPrefillCudarcOptions, MhaPagedPrefillBackend, MhaQkvLayout,
+    mha_batch_prefill_paged_cudarc_plan, mha_batch_prefill_paged_cudarc_run,
 };
 
 fn should_run_gpu_tests() -> bool {
@@ -12,6 +12,250 @@ fn should_run_gpu_tests() -> bool {
 
 fn encode_f16(value: f32) -> u16 {
     half::f16::from_f32(value).to_bits()
+}
+
+#[test]
+fn gpu_hopper_paged_bf16_matches_fa2() {
+    if !should_run_gpu_tests() {
+        return;
+    }
+    let ctx = CudaContext::new(0).unwrap();
+    let stream = ctx.new_stream().unwrap();
+    let hopper = ctx.compute_capability().unwrap() == (9, 0);
+    // Qwen3.8-27B GQA, with a partial final page and a cached prefix.
+    let (heads, kv_heads, dim, page, pages) = (24, 4, 256, 16, 33);
+    let kv_offsets = [0, pages as i32];
+    let kv_lens = [(page * pages - 1) as i32];
+    let kv_indptr = stream.clone_htod(&kv_offsets).unwrap();
+    let indices = stream
+        .clone_htod(&(0..pages as i32).rev().collect::<Vec<_>>())
+        .unwrap();
+    let last = stream.clone_htod(&[page as i32 - 1]).unwrap();
+    let mut float_ws = stream.alloc_zeros::<u8>(16 << 20).unwrap();
+    let mut int_ws = stream.alloc_zeros::<u8>(8 << 20).unwrap();
+    let mut host_ws = vec![0_u8; 8 << 20];
+    let mut state = 42_u32;
+    let mut tensor = |n| {
+        let data: Vec<_> = (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                half::bf16::from_f32((state >> 16) as f32 / 32768.0 - 1.0).to_bits()
+            })
+            .collect();
+        stream.clone_htod(&data).unwrap()
+    };
+    let k = tensor(page * pages * kv_heads * dim);
+    let v = tensor(page * pages * kv_heads * dim);
+    for rows in [1, 257] {
+        let offsets = [0, rows as i32];
+        let qo = stream.clone_htod(&offsets).unwrap();
+        let q = tensor(rows * heads * dim);
+        let mut run = |paged_backend| {
+            let options = MhaBatchPrefillCudarcOptions {
+                paged_backend,
+                causal: rows > 1,
+                enable_pdl: true,
+                enable_cuda_graph: rows == 1,
+                ..Default::default()
+            };
+            let plan = mha_batch_prefill_paged_cudarc_plan(
+                &stream,
+                &offsets,
+                &kv_offsets,
+                &kv_lens,
+                &mut float_ws,
+                &mut int_ws,
+                &mut host_ws,
+                heads,
+                kv_heads,
+                dim,
+                dim,
+                page,
+                DType::BF16,
+                options,
+            )?;
+            let mut out = stream.alloc_zeros::<u16>(rows * heads * dim).unwrap();
+            mha_batch_prefill_paged_cudarc_run(
+                &stream,
+                &plan,
+                &q,
+                &k,
+                &v,
+                &qo,
+                &kv_indptr,
+                &indices,
+                &last,
+                &mut float_ws,
+                &mut int_ws,
+                &mut out,
+                heads,
+                kv_heads,
+                dim,
+                dim,
+                page,
+                MhaQkvLayout::Nhd,
+                DType::BF16,
+                options,
+            )?;
+            Ok::<_, flashinfer_rs::FlashInferError>(stream.clone_dtoh(&out).unwrap())
+        };
+        let actual = run(MhaPagedPrefillBackend::Fa3);
+        if !hopper {
+            assert!(actual.unwrap_err().to_string().contains("requires SM90"));
+            return;
+        }
+        let reference = run(MhaPagedPrefillBackend::Fa2).unwrap();
+        let mut max_abs = 0.0_f32;
+        for (a, b) in actual.unwrap().iter().zip(reference) {
+            let diff =
+                (half::bf16::from_bits(*a).to_f32() - half::bf16::from_bits(b).to_f32()).abs();
+            assert!(diff.is_finite());
+            max_abs = max_abs.max(diff);
+        }
+        eprintln!("rows={rows}, max abs BF16 error vs FA2 = {max_abs}");
+        assert!(max_abs <= 0.002);
+    }
+}
+
+#[test]
+#[ignore = "benchmark on an idle Hopper GPU with --ignored --nocapture"]
+fn bench_hopper_paged_bf16() -> Result<(), Box<dyn std::error::Error>> {
+    use cudarc::driver::sys::{CUevent_flags, CUgraphInstantiate_flags, CUstreamCaptureMode};
+    let ctx = CudaContext::new(0)?;
+    assert_eq!(ctx.compute_capability()?, (9, 0));
+    // SAFETY: allocations, capture, and event timing all use the same stream.
+    unsafe { ctx.disable_event_tracking() };
+    let stream = ctx.new_stream()?;
+    let (heads, kv_heads, dim, page) = (24, 4, 256, 64);
+    let mut float_ws = stream.alloc_zeros::<u8>(128 << 20)?;
+    let mut int_ws = stream.alloc_zeros::<u8>(8 << 20)?;
+    let mut host_ws = vec![0_u8; 8 << 20];
+    let start = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+    let stop = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+    println!("\nquery_rows,kv_len,backend,p50_us,p95_us");
+    for (rows, kv) in [
+        (1, 128),
+        (1, 2048),
+        (1, 8192),
+        (1, 16384),
+        (16, 16),
+        (32, 32),
+        (64, 64),
+        (128, 128),
+        (192, 192),
+        (256, 256),
+        (384, 384),
+        (512, 512),
+        (1024, 1024),
+        (2048, 2048),
+        (4096, 4096),
+        (8192, 8192),
+        (16384, 16384),
+        (32, 8224),
+        (128, 8320),
+        (192, 8384),
+        (256, 8448),
+        (384, 8576),
+        (512, 8704),
+        (2048, 10240),
+        (128, 16512),
+        (256, 16640),
+        (512, 16896),
+        (1024, 17408),
+    ] {
+        let pages = (kv as usize).div_ceil(page);
+        let offsets = [0, rows as i32];
+        let kv_offsets = [0, pages as i32];
+        let qo = stream.clone_htod(&offsets)?;
+        let kv_indptr = stream.clone_htod(&kv_offsets)?;
+        let indices = stream.clone_htod(&(0..pages as i32).collect::<Vec<_>>())?;
+        let last = stream.clone_htod(&[(kv - 1) % page as i32 + 1])?;
+        let tensor = |n: usize, period| {
+            let data: Vec<_> = (0..n)
+                .map(|i| half::bf16::from_f32((i % period) as f32 / period as f32 - 0.5).to_bits())
+                .collect();
+            stream.clone_htod(&data)
+        };
+        let q = tensor(rows * heads * dim, 97)?;
+        let k = tensor(pages * page * kv_heads * dim, 89)?;
+        let v = tensor(pages * page * kv_heads * dim, 83)?;
+        let mut out = stream.alloc_zeros::<u16>(rows * heads * dim)?;
+        for paged_backend in [MhaPagedPrefillBackend::Fa2, MhaPagedPrefillBackend::Fa3] {
+            let uql = rows == 1 && paged_backend == MhaPagedPrefillBackend::Fa2;
+            let options = MhaBatchPrefillCudarcOptions {
+                paged_backend,
+                causal: rows > 1,
+                enable_pdl: true,
+                enable_cuda_graph: rows == 1,
+                fixed_uniform_q_len: uql,
+                uniform_q_len: i64::from(uql),
+                ..Default::default()
+            };
+            let plan = mha_batch_prefill_paged_cudarc_plan(
+                &stream,
+                &offsets,
+                &kv_offsets,
+                &[kv],
+                &mut float_ws,
+                &mut int_ws,
+                &mut host_ws,
+                heads,
+                kv_heads,
+                dim,
+                dim,
+                page,
+                DType::BF16,
+                options,
+            )?;
+            let mut launch = || {
+                mha_batch_prefill_paged_cudarc_run(
+                    &stream,
+                    &plan,
+                    &q,
+                    &k,
+                    &v,
+                    &qo,
+                    &kv_indptr,
+                    &indices,
+                    &last,
+                    &mut float_ws,
+                    &mut int_ws,
+                    &mut out,
+                    heads,
+                    kv_heads,
+                    dim,
+                    dim,
+                    page,
+                    MhaQkvLayout::Nhd,
+                    DType::BF16,
+                    options,
+                )
+            };
+            launch()?;
+            stream.synchronize()?;
+            // Measure device work alone, excluding planning, host calls and allocations.
+            stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            launch()?;
+            let graph = stream.end_capture(CUgraphInstantiate_flags(0))?.unwrap();
+            for _ in 0..10 {
+                graph.launch()?;
+            }
+            let mut times = Vec::new();
+            for _ in 0..51 {
+                start.record(&stream)?;
+                graph.launch()?;
+                stop.record(&stream)?;
+                stop.synchronize()?;
+                times.push(start.elapsed_ms(&stop)? * 1000.);
+            }
+            times.sort_by(f32::total_cmp);
+            println!(
+                "{rows},{kv},{paged_backend:?},{:.3},{:.3}",
+                times[25], times[48]
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]

@@ -10,7 +10,7 @@ use crate::ffi::{
 use crate::mha_batch_prefill::MhaBatchPrefillCudarcOptions;
 use crate::mha_batch_prefill::{
     MhaHostTensor1DI32Desc, MhaHostTensor1DU8Desc, MhaTensor1DI32Desc, MhaTensor1DU16Desc,
-    MhaTensor1DU32Desc, pack_fa2_query_lengths, validate_fa2_plan, validate_fa2_variant,
+    MhaTensor1DU32Desc, pack_fa2_query_lengths, validate_fa2_plan, validate_prefill_variant,
     validate_uniform_q_len,
 };
 use crate::mha_prefill::{
@@ -19,6 +19,76 @@ use crate::mha_prefill::{
 };
 use crate::norm::DType;
 use crate::runtime::FlashInferRuntime;
+
+/// Kernel family for a paged prefill plan and every launch using that plan.
+/// Use one family per captured graph. Their workspace layouts differ.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum MhaPagedPrefillBackend {
+    /// General-purpose paged prefill with optional split-KV scheduling.
+    #[default]
+    Fa2,
+    /// Hopper SM90 paged prefill with the SM90 work scheduler.
+    Fa3,
+}
+
+impl MhaPagedPrefillBackend {
+    // get_batch_prefill_uri in flashinfer/jit/attention/modules.py.
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Fa2 => "_kv_stride_equal",
+            Self::Fa3 => "_sm90",
+        }
+    }
+    // batch_prefill_sm90_jit_binding.cu ends the plan at window_left.
+    fn plan_args(self, args: &[TVMFFIAny; 21]) -> &[TVMFFIAny] {
+        match self {
+            Self::Fa2 => args,
+            Self::Fa3 => &args[..16],
+        }
+    }
+
+    // See the two paged_run_func calls in flashinfer/flashinfer/prefill.py.
+    // The common prefix ends with enable_pdl. All tensor entries borrow
+    // stack-backed descriptors through the synchronous TVM call only.
+    fn pack_run_args<'a>(
+        self,
+        args: &'a mut [TVMFFIAny; 29],
+        params: &MhaBatchPagedPrefillParams,
+        [custom_mask, mask_indptr, alibi]: [TVMFFIAny; 3],
+        [prefix_len, token_pos, max_item_len]: [TVMFFIAny; 3],
+    ) -> &'a [TVMFFIAny] {
+        let extra: &[TVMFFIAny] = match self {
+            Self::Fa2 => &[
+                custom_mask,
+                mask_indptr,
+                alibi,
+                prefix_len,
+                token_pos,
+                max_item_len,
+                any_none(),
+                any_none(), // optional NVFP4 K and V scales
+                any_f64(params.logits_soft_cap),
+                any_f64(params.sm_scale),
+                any_f64(1.0 / params.rope_scale),
+                any_f64(1.0 / params.rope_theta),
+                any_i64(params.token_pos_in_items_len),
+            ],
+            Self::Fa3 => &[
+                prefix_len,
+                token_pos,
+                max_item_len,
+                any_none(), // optional V scale
+                any_f64(params.logits_soft_cap),
+                any_f64(params.sm_scale),
+                any_f64(1.0), // default scalar V scale
+                any_i64(params.token_pos_in_items_len),
+            ],
+        };
+        let len = 16 + extra.len();
+        args[16..len].copy_from_slice(extra);
+        &args[..len]
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct MhaTensor4DDesc {
@@ -38,6 +108,7 @@ pub struct MhaTensor4DDesc {
 #[derive(Debug, Clone, Copy)]
 pub struct MhaBatchPagedPrefillParams {
     /// Query tensor, rank-3: `[qo_indptr[-1], num_qo_heads, head_dim_qk]`.
+    /// FA3 requires a 16-byte aligned base and token/head strides in multiples of 16 bytes.
     pub q: MhaTensor3DDesc,
     /// Paged key cache, rank-4:
     /// - `NHD`: `[num_pages, page_size, num_kv_heads, head_dim_qk]`
@@ -79,7 +150,7 @@ pub struct MhaBatchPagedPrefillParams {
     pub mask_mode: MhaMaskMode,
     /// KV layout enum (`NHD` or `HND`).
     pub kv_layout: MhaQkvLayout,
-    /// The shipped FA2 variants require `MhaPosEncodingMode::None`.
+    /// The supported paged variants require `MhaPosEncodingMode::None`.
     pub pos_encoding_mode: MhaPosEncodingMode,
     /// Left sliding-window size; `-1` disables sliding window.
     pub window_left: i64,
@@ -93,7 +164,7 @@ pub struct MhaBatchPagedPrefillParams {
     pub rope_theta: f64,
     /// Zero-padded token-position length for multi-item metadata.
     pub token_pos_in_items_len: i64,
-    /// Must be false for the shipped FA2 variants (FP32 QK reduction).
+    /// Must be false for the supported paged variants (FP32 QK reduction).
     pub use_fp16_qk_reduction: bool,
     /// Whether to enable Programmatic Dependent Launch.
     pub enable_pdl: bool,
@@ -310,7 +381,7 @@ impl MhaBatchPagedPrefillParams {
                 "q/paged_k_cache/paged_v_cache/out dtype mismatch",
             ));
         }
-        validate_fa2_variant(
+        validate_prefill_variant(
             self.q.dtype,
             self.q.dim2,
             self.out.dim2,
@@ -553,9 +624,9 @@ impl MhaBatchPagedPrefillParams {
         Ok(())
     }
 
-    fn kernel_uri(&self) -> String {
+    fn kernel_uri(&self, backend: MhaPagedPrefillBackend) -> String {
         format!(
-            "batch_prefill_with_kv_cache_dtype_q_{}_dtype_kv_{}_dtype_o_{}_dtype_idx_i32_head_dim_qk_{}_head_dim_vo_{}_posenc_{}_use_swa_{}_use_logits_cap_{}_f16qk_{}_kv_stride_equal",
+            "batch_prefill_with_kv_cache_dtype_q_{}_dtype_kv_{}_dtype_o_{}_dtype_idx_i32_head_dim_qk_{}_head_dim_vo_{}_posenc_{}_use_swa_{}_use_logits_cap_{}_f16qk_{}{}",
             dtype_filename(self.q.dtype),
             dtype_filename(self.paged_k_cache.dtype),
             dtype_filename(self.out.dtype),
@@ -565,12 +636,15 @@ impl MhaBatchPagedPrefillParams {
             bool_name(self.window_left >= 0),
             bool_name(self.logits_soft_cap > 0.0),
             bool_name(self.use_fp16_qk_reduction),
+            backend.suffix(),
         )
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct MhaBatchPagedPrefillPlanParams {
+    /// Kernel family selected for this plan. Defaults to FA2.
+    pub backend: MhaPagedPrefillBackend,
     /// Query/output ragged offsets on host, rank-1 int32: `[batch_size + 1]`.
     pub qo_indptr_host: MhaHostTensor1DI32Desc,
     /// Paged-KV page indptr on host, rank-1 int32: `[batch_size + 1]`.
@@ -605,13 +679,13 @@ pub struct MhaBatchPagedPrefillPlanParams {
     pub device_id: i32,
     /// Causal flag used by planning (`plan`) stage.
     pub causal: bool,
-    /// The shipped FA2 variants require `MhaPosEncodingMode::None`.
+    /// The supported paged variants require `MhaPosEncodingMode::None`.
     pub pos_encoding_mode: MhaPosEncodingMode,
     /// Left sliding-window size; `-1` disables sliding window.
     pub window_left: i64,
     /// Logits soft cap value; `> 0` enables capping.
     pub logits_soft_cap: f64,
-    /// Must be false for the shipped FA2 variants (FP32 QK reduction).
+    /// Must be false for the supported paged variants (FP32 QK reduction).
     pub use_fp16_qk_reduction: bool,
     /// FA2 fixed split size; `-1` means auto.
     pub fixed_split_size: i64,
@@ -653,6 +727,7 @@ impl MhaBatchPagedPrefillPlanParams {
         stream: *mut c_void,
     ) -> Self {
         Self {
+            backend: MhaPagedPrefillBackend::Fa2,
             qo_indptr_host,
             paged_kv_indptr_host,
             kv_len_arr_host,
@@ -682,6 +757,12 @@ impl MhaBatchPagedPrefillPlanParams {
             fixed_uniform_q_len: false,
             stream,
         }
+    }
+
+    /// Selects the paged attention scheduler and matching launch ABI.
+    pub fn with_backend(mut self, backend: MhaPagedPrefillBackend) -> Self {
+        self.backend = backend;
+        self
     }
 
     pub fn with_causal(mut self, causal: bool) -> Self {
@@ -789,7 +870,7 @@ impl MhaBatchPagedPrefillPlanParams {
         if self.q_dtype != self.kv_dtype || self.q_dtype != self.out_dtype {
             return Err(FlashInferError::invalid_argument("q/kv/out dtype mismatch"));
         }
-        validate_fa2_variant(
+        validate_prefill_variant(
             self.q_dtype,
             self.head_dim_qk,
             self.head_dim_vo,
@@ -811,6 +892,17 @@ impl MhaBatchPagedPrefillPlanParams {
 
         let batch_size = validate_indptr("qo_indptr_host", &qo_host)?;
         validate_uniform_q_len(&qo_host, self.uniform_q_len, self.fixed_uniform_q_len)?;
+        if self.backend == MhaPagedPrefillBackend::Fa3
+            && (self.fixed_split_size != -1
+                || self.disable_split_kv
+                || self.num_colocated_ctas != 0
+                || self.uniform_q_len != 0
+                || self.fixed_uniform_q_len)
+        {
+            return Err(FlashInferError::invalid_argument(
+                "FA3 does not accept FA2 split-KV, colocated CTA or uniform query settings",
+            ));
+        }
         let paged_batch_size = validate_indptr("paged_kv_indptr_host", &paged_kv_host)?;
         if paged_batch_size != batch_size {
             return Err(FlashInferError::invalid_argument(format!(
@@ -829,6 +921,18 @@ impl MhaBatchPagedPrefillPlanParams {
             return Err(FlashInferError::invalid_argument(
                 "kv_len_arr_host values must be >= 0",
             ));
+        }
+        // The SM90 kernel loads the KV lengths from the plan workspace.
+        // A longer length could index pages belonging to another request.
+        if self.backend == MhaPagedPrefillBackend::Fa3 {
+            for (pages, &len) in paged_kv_host.windows(2).zip(&kv_len_arr_host) {
+                let capacity = i64::from(pages[1] - pages[0]).saturating_mul(self.page_size);
+                if i64::from(len) > capacity {
+                    return Err(FlashInferError::invalid_argument(
+                        "FA3 planned KV length exceeds the request's paged capacity",
+                    ));
+                }
+            }
         }
 
         let qo_total = i64::from(*qo_host.last().unwrap_or(&0));
@@ -865,7 +969,7 @@ impl MhaBatchPagedPrefillPlanParams {
 
     fn kernel_uri(&self) -> String {
         format!(
-            "batch_prefill_with_kv_cache_dtype_q_{}_dtype_kv_{}_dtype_o_{}_dtype_idx_i32_head_dim_qk_{}_head_dim_vo_{}_posenc_{}_use_swa_{}_use_logits_cap_{}_f16qk_{}_kv_stride_equal",
+            "batch_prefill_with_kv_cache_dtype_q_{}_dtype_kv_{}_dtype_o_{}_dtype_idx_i32_head_dim_qk_{}_head_dim_vo_{}_posenc_{}_use_swa_{}_use_logits_cap_{}_f16qk_{}{}",
             dtype_filename(self.q_dtype),
             dtype_filename(self.kv_dtype),
             dtype_filename(self.out_dtype),
@@ -875,11 +979,14 @@ impl MhaBatchPagedPrefillPlanParams {
             bool_name(self.window_left >= 0),
             bool_name(self.logits_soft_cap > 0.0),
             bool_name(self.use_fp16_qk_reduction),
+            self.backend.suffix(),
         )
     }
 }
 
 pub struct MhaBatchPagedPrefillPlan {
+    backend: MhaPagedPrefillBackend,
+    causal: bool,
     runtime: &'static FlashInferRuntime,
     plan_result: TVMFFIAny,
     kernel_uri: String,
@@ -913,16 +1020,51 @@ impl Drop for MhaBatchPagedPrefillPlan {
     }
 }
 
+// hopper/sparse_mainloop.cuh builds a TMA descriptor for Q even with paged KV.
+fn validate_fa3_query(q: MhaTensor3DDesc) -> Result<(), FlashInferError> {
+    if !q.ptr.addr().is_multiple_of(16) {
+        return Err(FlashInferError::invalid_argument(
+            "FA3 query pointer must be 16-byte aligned",
+        ));
+    }
+    // cuTensorMapEncodeTiled takes byte strides. Both supported query types are 16-bit.
+    for stride in [q.stride0, q.stride1] {
+        if !(1..(1 << 39)).contains(&stride) || stride % 8 != 0 {
+            return Err(FlashInferError::invalid_argument(
+                "FA3 query token and head strides must be positive multiples of 16 bytes below 2^40 bytes",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl MhaBatchPagedPrefillPlan {
     fn validate_run_compatibility(
         &self,
         params: &MhaBatchPagedPrefillParams,
     ) -> Result<(), FlashInferError> {
-        if params.kernel_uri() != self.kernel_uri {
+        if self.backend == MhaPagedPrefillBackend::Fa3 {
+            validate_fa3_query(params.q)?;
+            let expected = if self.causal {
+                MhaMaskMode::Causal
+            } else {
+                MhaMaskMode::NonCausal
+            };
+            if params.mask_mode != expected
+                || params.custom_mask.is_some()
+                || params.mask_indptr.is_some()
+                || params.alibi_slopes.is_some()
+            {
+                return Err(FlashInferError::invalid_argument(
+                    "FA3 requires the planned causal or noncausal mask without custom masks or ALiBi",
+                ));
+            }
+        }
+        let requested = params.kernel_uri(self.backend);
+        if requested != self.kernel_uri {
             return Err(FlashInferError::invalid_argument(format!(
                 "prefill paged run kernel mismatch: planned `{}` but run requested `{}`",
-                self.kernel_uri,
-                params.kernel_uri()
+                self.kernel_uri, requested
             )));
         }
         if params.q.device_id != self.device_id {
@@ -1027,6 +1169,13 @@ unsafe fn mha_batch_prefill_paged_plan_with_runtime(
     params: &MhaBatchPagedPrefillPlanParams,
 ) -> Result<MhaBatchPagedPrefillPlan, FlashInferError> {
     let kernel_uri = params.kernel_uri();
+    if params.backend == MhaPagedPrefillBackend::Fa3
+        && runtime.device_provider(params.device_id)? != "sm90a"
+    {
+        return Err(FlashInferError::invalid_argument(
+            "FA3 paged prefill requires SM90",
+        ));
+    }
 
     let qo_host = read_host_i32(params.qo_indptr_host)?;
     let paged_kv_host = read_host_i32(params.paged_kv_indptr_host)?;
@@ -1169,7 +1318,7 @@ unsafe fn mha_batch_prefill_paged_plan_with_runtime(
                 params.device_id,
                 &kernel_uri,
                 "__tvm_ffi_plan",
-                &plan_args,
+                params.backend.plan_args(&plan_args),
                 &mut plan_result_any,
             )?;
         }
@@ -1177,6 +1326,8 @@ unsafe fn mha_batch_prefill_paged_plan_with_runtime(
         // TVM safe-call plan results are already owned Any values.
         let plan_result = std::mem::replace(&mut plan_result_any, any_none());
         let plan = MhaBatchPagedPrefillPlan {
+            backend: params.backend,
+            causal: params.causal,
             runtime,
             plan_result,
             kernel_uri,
@@ -1198,7 +1349,19 @@ unsafe fn mha_batch_prefill_paged_plan_with_runtime(
             float_workspace_len: params.float_workspace.len,
             int_workspace_len: params.int_workspace.len,
         };
-        validate_fa2_plan(runtime, plan.plan_result)?;
+        match plan.backend {
+            MhaPagedPrefillBackend::Fa2 => validate_fa2_plan(runtime, plan.plan_result)?,
+            // PrefillPlanSM90Info::FromVector validates the nine schedule
+            // entries. They do not include the FA2 query tile.
+            MhaPagedPrefillBackend::Fa3
+                if plan.plan_result.type_index != crate::ffi::KTVM_FFI_ARRAY =>
+            {
+                return Err(FlashInferError::invalid_argument(
+                    "FA3 planning did not return a plan array",
+                ));
+            }
+            MhaPagedPrefillBackend::Fa3 => {}
+        }
         Ok(plan)
     })();
 
@@ -1555,7 +1718,8 @@ unsafe fn mha_batch_prefill_paged_run_with_runtime(
         .map_or_else(any_none, |t| any_dltensor_ptr(t as *const DLTensor));
 
     let mut run_result = any_none();
-    let run_args: [TVMFFIAny; 29] = [
+    let mut run_args = [any_none(); 29];
+    run_args[..16].copy_from_slice(&[
         any_dltensor_ptr(&float_workspace_tensor),
         any_dltensor_ptr(&int_workspace_tensor),
         plan.plan_result,
@@ -1572,21 +1736,13 @@ unsafe fn mha_batch_prefill_paged_run_with_runtime(
         any_i64(kv_layout_code(params.kv_layout)),
         any_i64(params.window_left),
         any_bool(params.enable_pdl),
-        custom_mask_any,
-        mask_indptr_any,
-        alibi_any,
-        prefix_len_any,
-        token_pos_any,
-        max_item_len_any,
-        // Optional NVFP4 K/V cache scale tensors.
-        any_none(),
-        any_none(),
-        any_f64(params.logits_soft_cap),
-        any_f64(params.sm_scale),
-        any_f64(1.0 / params.rope_scale),
-        any_f64(1.0 / params.rope_theta),
-        any_i64(params.token_pos_in_items_len),
-    ];
+    ]);
+    let args = plan.backend.pack_run_args(
+        &mut run_args,
+        params,
+        [custom_mask_any, mask_indptr_any, alibi_any],
+        [prefix_len_any, token_pos_any, max_item_len_any],
+    );
 
     // SAFETY: stream context API contract comes from TVM-FFI and is validated on load.
     let previous_stream = unsafe { runtime.set_stream(params.q.device_id, params.stream)? };
@@ -1598,7 +1754,7 @@ unsafe fn mha_batch_prefill_paged_run_with_runtime(
             params.q.device_id,
             &plan.kernel_uri,
             "__tvm_ffi_paged_run",
-            &run_args,
+            args,
             &mut run_result,
         )
     };
@@ -1774,6 +1930,7 @@ where
         device_id,
         stream.cu_stream().cast(),
     )
+    .with_backend(options.paged_backend)
     .with_causal(options.causal)
     .with_pos_encoding_mode(options.pos_encoding_mode)
     .with_window_left(options.window_left)
@@ -2708,8 +2865,69 @@ mod tests {
     }
 
     #[test]
+    fn fa3_checks_query_alignment_and_allows_padded_heads() {
+        for dtype in [DType::F16, DType::BF16] {
+            let check = |address, stride0, stride1| {
+                validate_fa3_query(MhaTensor3DDesc {
+                    ptr: std::ptr::without_provenance(address),
+                    dtype,
+                    stride0,
+                    stride1,
+                    ..valid_params().q
+                })
+            };
+            check(0x1000, 1024, 128).unwrap();
+            check(0x1000, 1088, 136).unwrap();
+            assert!(check(0x1002, 1024, 128).is_err());
+            assert!(check(0x1000, 1032, 129).is_err());
+            assert!(check(0x1000, 1025, 128).is_err());
+            assert!(check(0x1000, -8, 128).is_err());
+            assert!(check(0x1000, 1 << 39, 128).is_err());
+        }
+    }
+
+    #[test]
+    fn fa3_uri_and_plan_constraints() {
+        let fa3 = MhaPagedPrefillBackend::Fa3;
+        let plan = valid_plan_params().with_backend(fa3);
+        plan.validate().unwrap();
+        assert_eq!(plan.kernel_uri(), valid_params().kernel_uri(fa3));
+        assert!(plan.kernel_uri().ends_with("_sm90"));
+        assert!(plan.with_uniform_q_len(2).validate().is_err());
+        assert!(plan.with_fixed_split_size(8).validate().is_err());
+        assert!(plan.with_disable_split_kv(true).validate().is_err());
+        assert!(plan.with_num_colocated_ctas(1).validate().is_err());
+        let mut too_short = plan;
+        too_short.page_size = 1;
+        assert!(too_short.validate().is_err());
+    }
+
+    #[test]
+    fn paged_abis_match_the_wheel() {
+        use crate::ffi::{KTVM_FFI_FLOAT, KTVM_FFI_INT};
+        let params = valid_params()
+            .with_sm_scale(0.125)
+            .with_logits_soft_cap(3.0);
+        for (backend, plan_len, run_len, cap_at) in [
+            (MhaPagedPrefillBackend::Fa2, 21, 29, 24),
+            (MhaPagedPrefillBackend::Fa3, 16, 24, 20),
+        ] {
+            assert_eq!(backend.plan_args(&[any_none(); 21]).len(), plan_len);
+            let mut buf = [any_none(); 29];
+            let packed = backend.pack_run_args(&mut buf, &params, [any_none(); 3], [any_none(); 3]);
+            assert_eq!(packed.len(), run_len);
+            assert_eq!(packed[run_len - 1].type_index, KTVM_FFI_INT);
+            for (idx, value) in [(cap_at, 3.0), (cap_at + 1, 0.125), (cap_at + 2, 1.0)] {
+                assert_eq!(packed[idx].type_index, KTVM_FFI_FLOAT);
+                // SAFETY: the checked TVM type stores its f64 in v_float64.
+                assert_eq!(unsafe { packed[idx].value.v_float64 }, value);
+            }
+        }
+    }
+
+    #[test]
     fn kernel_uri_matches_expected_pattern() {
-        let uri = valid_params().kernel_uri();
+        let uri = valid_params().kernel_uri(MhaPagedPrefillBackend::Fa2);
         assert!(uri.ends_with("_kv_stride_equal"));
         assert_eq!(valid_plan_params().kernel_uri(), uri);
         assert!(uri.contains("batch_prefill_with_kv_cache_dtype_q_f16"));

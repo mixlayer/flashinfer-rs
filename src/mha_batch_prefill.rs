@@ -13,8 +13,8 @@ use crate::mha_prefill::{
 use crate::norm::DType;
 use crate::runtime::{AnyObjectGuard, FlashInferRuntime};
 
-/// Restrict FA2 to the matching-dtype variants in the v0.7.8 provider wheels.
-pub(crate) fn validate_fa2_variant(
+/// Restrict prefill to matching-dtype variants common to both supported backends.
+pub(crate) fn validate_prefill_variant(
     dtype: DType,
     head_dim_qk: i64,
     head_dim_vo: i64,
@@ -28,7 +28,7 @@ pub(crate) fn validate_fa2_variant(
         || fp16_qk_reduction
     {
         return Err(FlashInferError::invalid_argument(
-            "FA2 requires F16/BF16, equal QK and VO widths of 64, 128 or 256, no positional encoding and FP32 QK reduction",
+            "Batch prefill requires F16/BF16, equal QK and VO widths of 64, 128 or 256, no positional encoding and FP32 QK reduction",
         ));
     }
     Ok(())
@@ -416,7 +416,7 @@ impl MhaBatchPrefillParams {
                 "q/k/v/out dtype mismatch",
             ));
         }
-        validate_fa2_variant(
+        validate_prefill_variant(
             self.q.dtype,
             self.q.dim2,
             self.out.dim2,
@@ -885,7 +885,7 @@ impl MhaBatchPrefillPlanParams {
         if self.q_dtype != self.kv_dtype || self.q_dtype != self.out_dtype {
             return Err(FlashInferError::invalid_argument("q/kv/out dtype mismatch"));
         }
-        validate_fa2_variant(
+        validate_prefill_variant(
             self.q_dtype,
             self.head_dim_qk,
             self.head_dim_vo,
@@ -1856,6 +1856,8 @@ fn dl_dtype_u32() -> DLDataType {
 #[cfg(feature = "cudarc")]
 #[derive(Debug, Clone, Copy)]
 pub struct MhaBatchPrefillCudarcOptions {
+    /// Backend for paged planning only. Ragged prefill continues to use FA2.
+    pub paged_backend: crate::MhaPagedPrefillBackend,
     pub causal: bool,
     pub pos_encoding_mode: MhaPosEncodingMode,
     pub window_left: i64,
@@ -1879,6 +1881,7 @@ pub struct MhaBatchPrefillCudarcOptions {
 impl Default for MhaBatchPrefillCudarcOptions {
     fn default() -> Self {
         Self {
+            paged_backend: crate::MhaPagedPrefillBackend::Fa2,
             causal: false,
             pos_encoding_mode: MhaPosEncodingMode::None,
             window_left: -1,

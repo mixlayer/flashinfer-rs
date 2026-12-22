@@ -40,7 +40,8 @@ pub use mha_batch_prefill::{
 };
 pub use mha_batch_prefill_paged::{
     MhaBatchPagedPrefillParams, MhaBatchPagedPrefillPlan, MhaBatchPagedPrefillPlanParams,
-    MhaTensor4DDesc, mha_batch_prefill_paged_plan, mha_batch_prefill_paged_run,
+    MhaPagedPrefillBackend, MhaTensor4DDesc, mha_batch_prefill_paged_plan,
+    mha_batch_prefill_paged_run,
 };
 #[cfg(feature = "cudarc")]
 pub use mha_batch_prefill_paged::{

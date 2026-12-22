@@ -396,6 +396,30 @@ mha_batch_prefill_paged_cudarc_run(
 )?;
 ```
 
+### Hopper FA3 paged prefill
+
+Paged planning defaults to FA2. On SM90, opt into the pinned FA3 module with
+`MhaBatchPagedPrefillPlanParams::with_backend(MhaPagedPrefillBackend::Fa3)`
+or set `MhaBatchPrefillCudarcOptions::paged_backend` to
+`MhaPagedPrefillBackend::Fa3`. The plan selects the launch ABI. Use a
+separate CUDA graph per backend and keep the planned causal mask at run time.
+Ragged prefill still uses FA2.
+
+FA3 accepts matching F16 or BF16 tensors with equal QK and VO head dimensions
+of 64, 128 or 256. The query base address must be 16-byte aligned, and its
+token and head strides must be multiples of eight elements. The cudarc wrapper
+requires packed queries with head stride `head_dim_qk`. For padded heads, pass
+the actual strides in `MhaTensor3DDesc` to `mha_batch_prefill_paged_run`.
+FA3 requires a causal or noncausal mask without ALiBi.
+Leave FA2 split-KV, colocated CTA and uniform query settings at their defaults.
+A request for FA3 on other GPUs returns an error. Benchmark short queries
+and long prefills separately before choosing a policy.
+
+To measure device time for a single Qwen3.8-27B attention layer on Hopper,
+run `cargo test --release --features cudarc --test mha_batch_prefill_paged_gpu bench_hopper -- --ignored --nocapture`.
+The benchmark reports microseconds for warmed CUDA graph launches, including
+cases with a cached prefix. It excludes planning, model execution and sampling.
+
 ### Uniform query lengths in FA2 CUDA graphs
 
 Paged and ragged batch prefill accept two planning options. Use `uniform_q_len`
