@@ -211,8 +211,22 @@ For paged KV append kernels, Rust resolves fixed symbols from `page.so` on first
 - `__tvm_ffi_append_paged_mla_kv_cache`
 
 For batched FA2 paged and ragged attention, the URI ends in `_kv_stride_equal`.
-Both planners pass 21 arguments, including trailing `uniform_q_len = 0` and
-`fixed_uniform_q_len = false`. The query offsets describe variable lengths.
+Both planners pass 21 arguments to `BatchPrefillWithKVCachePlan` in
+`csrc/batch_prefill_jit_binding.cu`. The last two are `uniform_q_len` (int64,
+default 0) and `fixed_uniform_q_len` (bool, default false). The same options
+are available on both plan parameter types and `MhaBatchPrefillCudarcOptions`.
+The run ABI is unchanged.
+
+Rust validates a positive length against every request in `qo_indptr_host`
+before calling TVM-FFI. Zero leaves the offsets unconstrained. Negative lengths,
+mismatches and a fixed flag without a positive length are errors. The FA2
+CUDA graph scheduler applies the GQA factor internally when sizing query tiles.
+The fixed flag also promises the same length across all replays. With automatic
+KV splitting, `PrefillSplitQOKVIndptr` in `include/flashinfer/attention/scheduler.cuh`
+can then omit the merge when the query tile count exceeds the split budget.
+Rust cannot check future replays, so callers must keep fixed graphs separate
+by query length.
+
 Rust takes ownership of the returned plan array, passes it to `ragged_run` or
 `paged_run` and releases it once when the plan is dropped.
 

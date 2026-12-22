@@ -21,10 +21,24 @@ fn gpu_smoke_launch_batch_prefill_ragged() {
         return;
     }
 
+    let options = MhaBatchPrefillCudarcOptions {
+        causal: true,
+        ..Default::default()
+    };
+    run_ragged([0, 2, 3], options);
+    run_ragged(
+        [0, 1, 2],
+        MhaBatchPrefillCudarcOptions {
+            enable_cuda_graph: true,
+            uniform_q_len: 1,
+            ..options
+        },
+    );
+}
+
+fn run_ragged(qo_indptr_host: [i32; 3], options: MhaBatchPrefillCudarcOptions) {
     let ctx = CudaContext::new(0).expect("create cuda context");
     let stream = ctx.new_stream().expect("create stream");
-
-    let qo_indptr_host = vec![0_i32, 2, 3];
     let kv_indptr_host = vec![0_i32, 3, 4];
 
     let qo_total = *qo_indptr_host.last().expect("qo last") as usize;
@@ -64,11 +78,6 @@ fn gpu_smoke_launch_batch_prefill_ragged() {
         .alloc_zeros::<u8>(8 * 1024 * 1024)
         .expect("alloc int workspace");
     let mut page_locked_int_workspace = vec![0_u8; 8 * 1024 * 1024];
-
-    let options = MhaBatchPrefillCudarcOptions {
-        causal: true,
-        ..Default::default()
-    };
 
     let plan = mha_batch_prefill_cudarc_plan(
         stream.as_ref(),

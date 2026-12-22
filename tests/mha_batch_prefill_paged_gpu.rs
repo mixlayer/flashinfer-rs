@@ -1,6 +1,6 @@
 #![cfg(feature = "cudarc")]
 
-use cudarc::driver::CudaContext;
+use cudarc::driver::{CudaContext, sys};
 use flashinfer_rs::{
     DType, MhaBatchPrefillCudarcOptions, MhaQkvLayout, mha_batch_prefill_paged_cudarc_plan,
     mha_batch_prefill_paged_cudarc_run,
@@ -12,6 +12,140 @@ fn should_run_gpu_tests() -> bool {
 
 fn encode_f16(value: f32) -> u16 {
     half::f16::from_f32(value).to_bits()
+}
+
+#[test]
+fn gpu_uniform_query_graph_decode_and_verify() {
+    if !should_run_gpu_tests() {
+        eprintln!("skipping GPU test (set FLASHINFER_RS_RUN_GPU_TESTS=1 to enable)");
+        return;
+    }
+
+    let ctx = CudaContext::new(0).expect("create cuda context");
+    // SAFETY: all allocations and operations use this one stream.
+    unsafe { ctx.disable_event_tracking() };
+    let stream = ctx.new_stream().expect("create stream");
+    let (qo_heads, kv_heads, dim, page_size) = (8, 4, 128, 8);
+    // One query tile per request. Exceed the FA2 split budget even on larger GPUs.
+    let sms = ctx
+        .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+        .unwrap();
+    let batch = 2 * sms as usize / kv_heads + 1;
+    let kv_indptr: Vec<_> = (0..=batch as i32).collect();
+    let kv_lens: Vec<_> = (0..batch).map(|i| (page_size - i % 2) as i32).collect();
+    let kv_offsets = stream.clone_htod(&kv_indptr).unwrap();
+    let indices = stream.clone_htod(&kv_indptr[..batch]).unwrap();
+    let last_page_lens = stream.clone_htod(&kv_lens).unwrap();
+    let k = stream
+        .alloc_zeros::<u16>(batch * page_size * kv_heads * dim)
+        .unwrap();
+    // With zero logits the mean of the first n odd numbers is exactly n.
+    let values: Vec<_> = (0..batch * page_size)
+        .flat_map(|i| {
+            std::iter::repeat_n(encode_f16((2 * (i % page_size) + 1) as f32), kv_heads * dim)
+        })
+        .collect();
+    let v = stream.clone_htod(&values).unwrap();
+    let mut float_ws = stream.alloc_zeros::<u8>(16 << 20).unwrap();
+    let mut int_ws = stream.alloc_zeros::<u8>(8 << 20).unwrap();
+    let mut host_ws = vec![0_u8; 8 << 20];
+
+    for q_len in [1, 4] {
+        let qo_indptr: Vec<_> = (0..=batch).map(|i| (i * q_len) as i32).collect();
+        let qo_offsets = stream.clone_htod(&qo_indptr).unwrap();
+        let q = stream
+            .alloc_zeros::<u16>(batch * q_len * qo_heads * dim)
+            .unwrap();
+        let mut out = stream
+            .alloc_zeros::<u16>(batch * q_len * qo_heads * dim)
+            .unwrap();
+        let mut replay = |fixed_uniform_q_len| {
+            let options = MhaBatchPrefillCudarcOptions {
+                causal: q_len > 1,
+                enable_cuda_graph: true,
+                uniform_q_len: q_len as i64,
+                fixed_uniform_q_len,
+                ..Default::default()
+            };
+            let plan = mha_batch_prefill_paged_cudarc_plan(
+                &stream,
+                &qo_indptr,
+                &kv_indptr,
+                &kv_lens,
+                &mut float_ws,
+                &mut int_ws,
+                &mut host_ws,
+                qo_heads,
+                kv_heads,
+                dim,
+                dim,
+                page_size,
+                DType::F16,
+                options,
+            )
+            .expect("plan uniform queries");
+            let mut launch = |out: &mut _| {
+                mha_batch_prefill_paged_cudarc_run(
+                    &stream,
+                    &plan,
+                    &q,
+                    &k,
+                    &v,
+                    &qo_offsets,
+                    &kv_offsets,
+                    &indices,
+                    &last_page_lens,
+                    &mut float_ws,
+                    &mut int_ws,
+                    out,
+                    qo_heads,
+                    kv_heads,
+                    dim,
+                    dim,
+                    page_size,
+                    MhaQkvLayout::Nhd,
+                    DType::F16,
+                    options,
+                )
+                .expect("launch uniform queries");
+            };
+            launch(&mut out);
+            stream.memset_zeros(&mut out).unwrap();
+            stream.synchronize().unwrap();
+            stream
+                .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                .unwrap();
+            launch(&mut out);
+            let graph = stream
+                .end_capture(sys::CUgraphInstantiate_flags(0))
+                .unwrap()
+                .expect("captured FA2 graph");
+            graph.launch().expect("replay FA2 graph");
+            let output = stream.clone_dtoh(&out).unwrap();
+            for (i, row) in output.chunks_exact(qo_heads * dim).enumerate() {
+                let visible = kv_lens[i / q_len] as usize - q_len + i % q_len + 1;
+                assert!(
+                    row.iter().all(|&x| x == encode_f16(visible as f32)),
+                    "row {i}, q_len={q_len}, fixed={fixed_uniform_q_len}"
+                );
+            }
+            let mut count = 0;
+            // SAFETY: the graph is live. A null nodes array requests just the count.
+            unsafe {
+                sys::cuGraphGetNodes(graph.cu_graph(), std::ptr::null_mut(), &mut count)
+                    .result()
+                    .expect("count captured nodes");
+            }
+            count
+        };
+        let with_merge = replay(false);
+        let without_merge = replay(true);
+        assert_eq!(
+            without_merge + 1,
+            with_merge,
+            "expected one fewer merge launch for q_len={q_len}"
+        );
+    }
 }
 
 #[test]
