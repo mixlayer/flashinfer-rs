@@ -7,7 +7,7 @@ use crate::ffi::{
     DLDataType, DLDevice, DLTensor, KDL_BFLOAT, KDL_CUDA, KDL_FLOAT, KDL_FLOAT8_E4M3FN, KDL_INT,
     TVMFFIAny, any_bool, any_dltensor_ptr, any_f64, any_i64, any_none,
 };
-use crate::runtime::{AnyObjectGuard, FlashInferRuntime, RawObjectGuard};
+use crate::runtime::{AnyObjectGuard, FlashInferRuntime, RawObjectGuard, StreamRestoreGuard};
 
 const ARRAY_GLOBAL: &str = "ffi.Array";
 const ROUTING_FROM_LOGITS: i64 = 0;
@@ -705,42 +705,6 @@ unsafe fn make_i64_array(
         )?;
     }
     Ok(result)
-}
-
-struct StreamRestoreGuard<'a> {
-    runtime: &'a FlashInferRuntime,
-    device_id: i32,
-    previous_stream: *mut c_void,
-    active: bool,
-}
-
-impl<'a> StreamRestoreGuard<'a> {
-    fn new(runtime: &'a FlashInferRuntime, device_id: i32, previous_stream: *mut c_void) -> Self {
-        Self {
-            runtime,
-            device_id,
-            previous_stream,
-            active: true,
-        }
-    }
-
-    fn restore_now(&mut self) -> Result<(), FlashInferError> {
-        if !self.active {
-            return Ok(());
-        }
-        self.active = false;
-        // SAFETY: previous_stream was returned by TVMFFIEnvSetStream for this device.
-        unsafe {
-            self.runtime
-                .restore_stream(self.device_id, self.previous_stream)
-        }
-    }
-}
-
-impl Drop for StreamRestoreGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self.restore_now();
-    }
 }
 
 /// Options for the `cudarc` SM100 TensorRT-LLM Gen FP8 block-scale MoE wrapper.

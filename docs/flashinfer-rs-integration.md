@@ -62,6 +62,7 @@ The Rust integration calls the exported TVM-FFI host wrapper:
 - `__tvm_ffi_append_paged_mla_kv_cache` (from fixed `page.so`)
 - `__tvm_ffi_softmax`, sampling/filtering functions, renormalization/masking functions, and `__tvm_ffi_chain_speculative_sampling` (from fixed `sampling.so`)
 - `__tvm_ffi_radix_topk` (from fixed `topk.so`)
+- `__tvm_ffi_resolve_format`, `__tvm_ffi_resolve_attention` and `__tvm_ffi_execute_attention` (from `sparse_mla_sm120.so` on SM120 and SM121)
 - `__tvm_ffi_plan`, `__tvm_ffi_ragged_run`, and `__tvm_ffi_paged_run` (for `batch_prefill_with_kv_cache` JIT-cache modules)
 - `__tvm_ffi_plan` and `__tvm_ffi_run` (for `batch_decode_with_kv_cache` JIT-cache modules)
 - `__tvm_ffi_init` (for `fused_moe_{90,100,103,120}` JIT-cache modules; `run_moe` resolved from returned module)
@@ -204,6 +205,25 @@ The v0.7.8 batched MLA provider uses the `_planabi2` URI. Its planner returns
 the plan array and the byte count for the staged integer workspace. Rust uploads
 that workspace on the plan stream and passes the plan array to `run` with unit
 KV scales for the existing FP16/BF16 API.
+
+For SM120/SM121, call `sparse_mla_sm120_plan` once per device, shape and KV
+scale format before graph capture. For the supported 576-wide queries,
+`SparseMlaSm120KvScaleFormat::ArbitraryFp32` selects GLM-NSA. Both `Pow2Fp32`
+and the upstream default `Auto` select DeepSeek V3.2 and require power-of-two
+scales. FlashInfer resolves the format and the split-K decode or paged prefill
+kernel and reports temporary storage sizes. Allocate the two buffers from
+`plan.workspace_lengths()` in BF16 and F32 elements respectively. Keep them
+alive through execution and graph replay. Independent streams need separate
+scratch. The cudarc equivalents are `sparse_mla_sm120_cudarc_plan` and
+`sparse_mla_sm120_cudarc_run`.
+
+`sparse_mla_sm120_run` reads contiguous BF16 queries shaped
+`[tokens, heads, 576]` and contiguous I32 indices shaped `[tokens, topk]`.
+Each physical slot addresses one 656-byte record consisting of 512 E4M3
+values, four inline FP32 scales and 64 BF16 RoPE coordinates. Use -1 for
+masked slots, including future positions during prefill, and pad the row
+width to a multiple of 64. The outputs are BF16 `[tokens, heads, 512]` and
+F32 log-sum-exp `[tokens, heads]`.
 
 For paged KV append kernels, Rust resolves fixed symbols from `page.so` on first use:
 

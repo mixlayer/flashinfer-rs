@@ -323,6 +323,49 @@ struct ManagedTensorContext {
     strides: Box<[i64]>,
 }
 
+/// Restores the previous TVM-FFI stream on success, error, or unwind.
+pub(crate) struct StreamRestoreGuard<'a> {
+    runtime: &'a FlashInferRuntime,
+    device_id: i32,
+    previous_stream: *mut c_void,
+    active: bool,
+}
+
+impl<'a> StreamRestoreGuard<'a> {
+    /// Saves the stream returned by `set_stream`.
+    pub(crate) fn new(
+        runtime: &'a FlashInferRuntime,
+        device_id: i32,
+        previous_stream: *mut c_void,
+    ) -> Self {
+        Self {
+            runtime,
+            device_id,
+            previous_stream,
+            active: true,
+        }
+    }
+
+    /// Restores the previous stream and propagates any TVM-FFI error.
+    pub(crate) fn restore_now(&mut self) -> Result<(), FlashInferError> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        // SAFETY: previous_stream was returned by TVMFFIEnvSetStream for this device.
+        unsafe {
+            self.runtime
+                .restore_stream(self.device_id, self.previous_stream)
+        }
+    }
+}
+
+impl Drop for StreamRestoreGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.restore_now();
+    }
+}
+
 pub(crate) struct AnyObjectGuard<'a> {
     runtime: &'a FlashInferRuntime,
     object: Option<TVMFFIObjectHandle>,
@@ -1082,23 +1125,25 @@ fn cuda_runtime_fns() -> Result<&'static CudaRuntimeFns, String> {
         .map_err(Clone::clone)
 }
 
-fn cuda_compute_capability(device_id: i32) -> Result<(c_int, c_int), FlashInferError> {
+/// Queries one CUDA runtime attribute for the selected device ordinal.
+pub(crate) fn cuda_device_attribute(device_id: i32, attr: c_int) -> Result<c_int, FlashInferError> {
     let fns = cuda_runtime_fns().map_err(FlashInferError::invalid_argument)?;
-    let query = |attr| {
-        let mut value = 0;
-        // SAFETY: CUDA validates the device ordinal and writes one integer.
-        let code = unsafe { (fns.device_get_attribute)(&mut value, attr, device_id) };
-        if code != 0 {
-            return Err(FlashInferError::invalid_argument(format!(
-                "failed to query compute capability for CUDA device {device_id}: {}",
-                cuda_error_message(fns, code),
-            )));
-        }
-        Ok(value)
-    };
+    let mut value = 0;
+    // SAFETY: CUDA validates the device ordinal and writes one integer.
+    let code = unsafe { (fns.device_get_attribute)(&mut value, attr, device_id) };
+    if code != 0 {
+        return Err(FlashInferError::invalid_argument(format!(
+            "failed to query attribute {attr} for CUDA device {device_id}: {}",
+            cuda_error_message(fns, code),
+        )));
+    }
+    Ok(value)
+}
+
+fn cuda_compute_capability(device_id: i32) -> Result<(c_int, c_int), FlashInferError> {
     Ok((
-        query(CUDA_COMPUTE_CAPABILITY_MAJOR)?,
-        query(CUDA_COMPUTE_CAPABILITY_MINOR)?,
+        cuda_device_attribute(device_id, CUDA_COMPUTE_CAPABILITY_MAJOR)?,
+        cuda_device_attribute(device_id, CUDA_COMPUTE_CAPABILITY_MINOR)?,
     ))
 }
 

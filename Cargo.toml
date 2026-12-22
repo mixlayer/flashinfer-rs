@@ -91,6 +91,7 @@ default = []
 cudarc = ["dep:cudarc"]
 
 [dependencies]
+half = "2.4.1"
 cudarc = { version = "0.19.10", optional = true, features = [
   "cuda-version-from-build-system",
   "driver",
@@ -111,7 +112,6 @@ serde = { version = "1.0.218", features = ["derive"] }
 toml = "0.8.20"
 
 [dev-dependencies]
-half = "2.4.1"
 serde = { version = "1.0.218", features = ["derive"] }
 tempfile = "3.17.1"
 toml = "0.8.20"

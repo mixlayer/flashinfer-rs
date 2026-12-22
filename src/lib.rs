@@ -12,6 +12,7 @@ pub mod paged_kv_append;
 mod provider;
 pub mod runtime;
 pub mod sampling;
+pub mod sparse_mla;
 pub mod topk;
 pub mod trtllm_allreduce;
 pub mod trtllm_gen_moe;
@@ -109,6 +110,12 @@ pub use sampling::{
     top_k_top_p_sampling_from_probs_cudarc, top_p_renorm_probs_cudarc,
     top_p_sampling_from_probs_cudarc,
 };
+pub use sparse_mla::{
+    SparseMlaSm120Buffer, SparseMlaSm120KvScaleFormat, SparseMlaSm120Plan,
+    SparseMlaSm120PlanParams, SparseMlaSm120RunParams, sparse_mla_sm120_plan, sparse_mla_sm120_run,
+};
+#[cfg(feature = "cudarc")]
+pub use sparse_mla::{sparse_mla_sm120_cudarc_plan, sparse_mla_sm120_cudarc_run};
 #[cfg(feature = "cudarc")]
 pub use topk::top_k_cudarc;
 pub use topk::{
